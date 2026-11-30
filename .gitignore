@@ -1,0 +1,8 @@
+build/
+dist/
+*.spec
+__pycache__/
+debug/
+reports/
+config.json
+.venv/
