@@ -29,10 +29,11 @@ import core
 import gamepaths as gp
 import report
 import sound
+from overlay import Overlay
 from i18n import L, set_lang
 
 APP_NAME = "DBD Perk Layer"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.1"
 # Куда игроки шлют отзывы: "владелец/репозиторий" на GitHub. Пусто — отчёт просто сохраняется в папку.
 FEEDBACK_REPO = "YashaFX/DBDPerkOverlay"
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -71,8 +72,13 @@ DEFAULTS = {
     "lang": "ru",
     "wizard_done": False,
     "lang_chosen": False,
+    "output": "reshade",            # reshade | overlay (окно поверх игры, без ReShade)
+    "overlay_hide_capture": False,  # скрывать окно с перками от записи и стрима
+    "overlay_opacity": 100,
+    "layer_visible": True,          # кнопка «Выключить / Включить оверлей»
+    "hotkey_toggle": "f5",
 }
-HOTKEY_DEFAULTS = {"hotkey_capture": "f8", "hotkey_layout": "f7", "hotkey_clear": "f6", "reload_key": "f9"}
+HOTKEY_DEFAULTS = {"hotkey_capture": "f8", "hotkey_layout": "f7", "hotkey_clear": "f6", "hotkey_toggle": "f5", "reload_key": "f9"}
 
 AUTHOR = "Who_Yasha"
 AUTHOR_URL = "https://twitch.tv/who_yasha"
@@ -168,9 +174,20 @@ def tap(name, hold=0.04):
 
 
 # ---------------------------------------------------------------- захват экрана
-def grab(monitor_index: int) -> np.ndarray:
+def _mss():
     import mss
-    with mss.mss() as sct:
+    return getattr(mss, "MSS", None) or mss.mss
+
+
+def monitor_rect(monitor_index: int):
+    with _mss()() as sct:
+        mons = sct.monitors
+        m = mons[monitor_index] if monitor_index < len(mons) else mons[1]
+        return m["left"], m["top"], m["width"], m["height"]
+
+
+def grab(monitor_index: int) -> np.ndarray:
+    with _mss()() as sct:
         mons = sct.monitors
         mon = mons[monitor_index] if monitor_index < len(mons) else mons[1]
         shot = np.array(sct.grab(mon))
@@ -390,6 +407,7 @@ class App:
         apply_theme(root)
         self.load_images()
         self.outer = None
+        self.overlay = None
         self.build_ui()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Unmap>", self.on_unmap)
@@ -397,6 +415,11 @@ class App:
         root.after(50, self._pump_ui)
         self.apply_hotkeys()
         self.start_tray()
+        self.overlay = Overlay()
+        if self.cfg["output"] == "overlay":
+            self.overlay.start()
+            self.overlay.set_hide_from_capture(self.cfg["overlay_hide_capture"])
+            self.overlay.set_opacity(self.cfg["overlay_opacity"] / 100)
         self.init_game_dir()
         self.load_demo()
         if not self.cfg.get("lang_chosen"):
@@ -608,8 +631,11 @@ class App:
             if not on:
                 b.bind("<Enter>", lambda e, w=b: w.configure(fg=C["bone"]))
                 b.bind("<Leave>", lambda e, w=b: w.configure(fg=C["muted"]))
+        self.btn_vis = ttk.Button(hb, command=lambda: self.run_bg(self.toggle_visibility))
+        self.btn_vis.pack(side="left", padx=(0, 8))
         self.btn_tray = ttk.Button(hb, text=L("Свернуть в трей", "Minimize to tray"), command=self.hide_to_tray)
         self.btn_tray.pack(side="left")
+        self.update_vis_button()
 
         nb = ttk.Notebook(outer)
         nb.grid(row=1, column=0, sticky="nsew")
@@ -703,10 +729,11 @@ class App:
         ttk.Button(bf, text=L("Сбросить всё", "Reset all"), command=self.reset_style).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text=L("Отправить в игру", "Send to game"), style="Accent.TButton",
                    command=lambda: self.run_bg(self.push_to_game)).pack(side="left")
-        lv = ttk.Frame(left, style="Panel.TFrame", padding=(8, 4)); lv.pack(fill="x", pady=(8, 0))
         self.var_live = self.bind_cfg(tk.BooleanVar(value=c.get("live_push", False)), "live_push", bool)
-        ttk.Checkbutton(lv, text=L("Сразу обновлять слой в игре при изменении", "Update the in-game layer live"),
-                        variable=self.var_live).pack(anchor="w")
+        if c["output"] == "reshade":      # в режиме окна слой и так обновляется мгновенно
+            lv = ttk.Frame(left, style="Panel.TFrame", padding=(8, 4)); lv.pack(fill="x", pady=(8, 0))
+            ttk.Checkbutton(lv, text=L("Сразу обновлять слой в игре при изменении", "Update the in-game layer live"),
+                            variable=self.var_live).pack(anchor="w")
 
         tr = ttk.Frame(right); tr.pack(fill="x", pady=(0, 4))
         self.preview_title = ttk.Label(tr, text=L("ПРЕВЬЮ", "PREVIEW"), font=F_TAB, foreground=C["muted"])
@@ -729,6 +756,24 @@ class App:
     # ======================= ИГРА
     def _build_game(self, game):
         c = self.cfg
+        self.status_rows = None
+        self.presets_box = None
+        o, f = card(game, L("Как показывать перки", "How to show the perks"))
+        o.pack(fill="x", pady=(0, 8))
+        self.var_output = tk.StringVar(value=c["output"])
+        mr = ttk.Frame(f, style="Panel.TFrame"); mr.pack(fill="x")
+        ttk.Radiobutton(mr, text=L("Через ReShade", "Via ReShade"), value="reshade", variable=self.var_output,
+                        command=self.on_output_changed).pack(side="left", padx=(0, 24))
+        ttk.Radiobutton(mr, text=L("Окном поверх игры (без ReShade)", "Overlay window (no ReShade)"), value="overlay",
+                        variable=self.var_output, command=self.on_output_changed).pack(side="left")
+        ttk.Label(f, style="Muted.TLabel", justify="left", text=L(
+            "ReShade — перки рисуются внутри игры, видны в любом режиме экрана с ReShade.\n"
+            "Окно поверх игры — ничего ставить не нужно, слой обновляется мгновенно; нужен режим «Оконный без рамки».",
+            "ReShade — perks are drawn inside the game by ReShade.\n"
+            "Overlay window — nothing to install, updates instantly; needs “Borderless windowed” mode.")).pack(anchor="w", pady=(6, 0))
+        if c["output"] == "overlay":
+            self._build_game_overlay(game)
+            return
         o, f = card(game, L("Папка с игрой", "Game folder"))
         o.pack(fill="x", pady=(0, 8))
         row = ttk.Frame(f, style="Panel.TFrame"); row.pack(fill="x")
@@ -786,6 +831,67 @@ class App:
             "2. If you create a new ReShade preset, press “Enable in all presets”.\n"
             f"3. Press {pretty_key(self.cfg['hotkey_capture'])} — perks appear next to the portraits.")).pack(anchor="w")
 
+    def _build_game_overlay(self, game):
+        c = self.cfg
+        o, f = card(game, L("Окно поверх игры", "Overlay window"))
+        o.pack(fill="x", pady=(0, 8))
+        cb = ttk.Checkbutton(f, text=L("Скрывать перки от записи и стрима (OBS, Discord) — их увидите только вы",
+                                       "Hide the perks from recording and streaming (OBS, Discord) — only you see them"),
+                             variable=self.bind_cfg(tk.BooleanVar(value=c["overlay_hide_capture"]), "overlay_hide_capture", bool,
+                                                    after=lambda: self.overlay and self.overlay.set_hide_from_capture(self.cfg["overlay_hide_capture"])))
+        cb.pack(anchor="w")
+        ttk.Label(f, text=L("Работает в Windows 10 (версия 2004 и новее) и Windows 11.",
+                            "Works on Windows 10 (version 2004 or newer) and Windows 11."),
+                  style="Muted.TLabel").pack(anchor="w", padx=(22, 0))
+        vr = ttk.Frame(f, style="Panel.TFrame"); vr.pack(fill="x", pady=(8, 0))
+        ttk.Label(vr, text=L("Непрозрачность перков", "Perk opacity"), style="Panel.TLabel").pack(side="left")
+        self.var_opacity = self.bind_cfg(tk.IntVar(value=c["overlay_opacity"]), "overlay_opacity", int,
+                                         after=lambda: self.overlay and self.overlay.set_opacity(self.cfg["overlay_opacity"] / 100))
+        red_scale(vr, self.var_opacity, 20, 100, None, length=200).pack(side="left", padx=8)
+        tk.Label(vr, textvariable=self.var_opacity, width=3, bg=C["panel"], fg=C["bone"], font=F_BOLD).pack(side="left")
+        tk.Label(vr, text="%", bg=C["panel"], fg=C["muted"], font=F_BODY).pack(side="left")
+        self.reset_btn(vr, lambda: self.var_opacity.set(100)).pack(side="left", padx=(8, 0))
+
+        o, f = card(game, L("В игре", "In game"))
+        o.pack(fill="x")
+        ttk.Label(f, style="Panel.TLabel", justify="left", text=L(
+            "1. Включите в настройках DBD режим экрана «Оконный без рамки» (Borderless).\n"
+            "    В полноэкранном режиме Windows не даёт окнам рисоваться поверх игры.\n"
+            f"2. Нажмите {pretty_key(self.cfg['hotkey_capture'])} — перки появятся у аватарок сразу, без перезагрузки.\n"
+            "3. Окно не мешает игре: клики и клавиши проходят сквозь него.\n"
+            "4. ReShade и папка игры для этого режима не нужны.",
+            "1. Set DBD's display mode to “Borderless windowed”.\n"
+            "    In exclusive fullscreen Windows doesn't let windows draw over the game.\n"
+            f"2. Press {pretty_key(self.cfg['hotkey_capture'])} — perks appear next to the portraits instantly.\n"
+            "3. The window never gets in the way: clicks and keys pass through it.\n"
+            "4. Neither ReShade nor the game folder is needed in this mode.")).pack(anchor="w")
+
+    def on_output_changed(self):
+        mode = self.var_output.get()
+        if mode == self.cfg["output"]:
+            return
+        self.cfg["output"] = mode
+        self.save_config_quiet()
+        tab = self.nb.index("current")
+        if mode == "overlay":
+            self.overlay.start()
+            self.overlay.set_hide_from_capture(self.cfg["overlay_hide_capture"])
+            self.overlay.set_opacity(self.cfg["overlay_opacity"] / 100)
+            self.run_bg(self._clear_reshade_layer)           # чтобы перки не задвоились, если ReShade остался включён
+            self.log(L("Режим: окно поверх игры.", "Mode: overlay window."))
+        else:
+            self.overlay.clear()
+            self.install(force=False, announce=False)
+            self.log(L("Режим: ReShade.", "Mode: ReShade."))
+        self.build_ui()
+        self.nb.select(tab)
+        if self.analysis and self.preview_src != "demo":
+            self.run_bg(self.push_to_game)
+
+    def _clear_reshade_layer(self):
+        if self.game_ready():
+            self.publish_reshade(np.zeros((8, 8, 4), np.uint8), quiet=True)
+
     # ======================= НАСТРОЙКИ
     def _build_settings(self, sett):
         c = self.cfg
@@ -795,8 +901,9 @@ class App:
         g = ttk.Frame(f, style="Panel.TFrame"); g.pack(fill="x")
         self.hotkey_row(g, 0, "hotkey_capture", L("Снять перки", "Capture perks"))
         self.hotkey_row(g, 1, "hotkey_layout", L("Сменить вид", "Switch layout"))
-        self.hotkey_row(g, 2, "hotkey_clear", L("Очистить слой", "Clear layer"))
-        self.hotkey_row(g, 3, "reload_key", L("Перезагрузка ReShade", "ReShade reload"))
+        self.hotkey_row(g, 2, "hotkey_toggle", L("Вкл / выкл оверлей", "Overlay on / off"))
+        self.hotkey_row(g, 3, "hotkey_clear", L("Очистить слой", "Clear layer"))
+        self.hotkey_row(g, 4, "reload_key", L("Перезагрузка ReShade", "ReShade reload"))
         ttk.Label(f, text=L("Нажмите на кнопку, затем нужную клавишу. ↺ — по умолчанию.\nКлавиша перезагрузки сама прописывается в ReShade.ini.",
                             "Click a button, then press the key. ↺ — default.\nThe reload key is written to ReShade.ini automatically."),
                   style="Muted.TLabel", justify="left").pack(anchor="w", pady=(4, 0))
@@ -906,6 +1013,7 @@ class App:
         c = self.cfg
         self.lbl_keys.configure(text=f"{pretty_key(c['hotkey_capture'])}  {L('снять перки', 'capture')}     "
                                      f"{pretty_key(c['hotkey_layout'])}  {L('сменить вид', 'layout')}     "
+                                     f"{pretty_key(c['hotkey_toggle'])}  {L('вкл/выкл', 'on/off')}     "
                                      f"{pretty_key(c['hotkey_clear'])}  {L('очистить', 'clear')}")
 
     def status(self, text):
@@ -943,8 +1051,9 @@ class App:
                 self.log(L("Игра найдена автоматически: ", "Game found automatically: ") + found[0])
             else:
                 self.ui(self.refresh_status)
-                self.log(L("Игра не найдена автоматически — укажите папку на вкладке «Игра».",
-                           "Game not found automatically — pick the folder on the “Game” tab."))
+                if self.cfg["output"] == "reshade":
+                    self.log(L("Игра не найдена автоматически — укажите папку на вкладке «Игра».",
+                               "Game not found automatically — pick the folder on the “Game” tab."))
         threading.Thread(target=job, daemon=True).start()
 
     def pick_dir(self, parent=None):
@@ -1012,6 +1121,8 @@ class App:
 
     def install(self, force=False, announce=False):
         """Шейдер, пустая текстура, клавиша перезагрузки и эффект во всех пресетах. Можно вызывать сколько угодно."""
+        if self.cfg["output"] != "reshade":
+            return
         g = self.cfg.get("game_dir", "")
         if not g or not gp.game_exe_in(g):
             self.refresh_status()
@@ -1088,7 +1199,7 @@ class App:
         return changed
 
     def refresh_presets(self):
-        if not hasattr(self, "presets_box"):
+        if not getattr(self, "presets_box", None):
             return
         for w in self.presets_box.winfo_children():
             w.destroy()
@@ -1111,7 +1222,7 @@ class App:
                      bg=C["panel"], fg=C["muted"], font=F_SMALL).pack(anchor="w")
 
     def refresh_status(self, bad_path=None):
-        if not hasattr(self, "status_rows"):
+        if not getattr(self, "status_rows", None):
             return
 
         def put(key, state, text):
@@ -1151,6 +1262,8 @@ class App:
             M(L("Открыть", "Open"), lambda *_: self.ui(self.show_window), default=True),
             M(L("Снять перки", "Capture perks"), lambda *_: self.run_bg(self.capture)),
             M(L("Сменить вид", "Switch layout"), lambda *_: self.run_bg(self.toggle_layout)),
+            M(lambda *_: L("Выключить оверлей", "Turn overlay off") if self.cfg["layer_visible"] else L("Включить оверлей", "Turn overlay on"),
+              lambda *_: self.run_bg(self.toggle_visibility)),
             M(L("Очистить слой", "Clear layer"), lambda *_: self.run_bg(self.clear_layer)),
             pystray.Menu.SEPARATOR,
             M(L(f"Автор: {AUTHOR} (Twitch)", f"Author: {AUTHOR} (Twitch)"), lambda *_: webbrowser.open(AUTHOR_URL)),
@@ -1208,6 +1321,11 @@ class App:
     def quit(self):
         self.save_config_quiet()
         try:
+            if self.overlay:
+                self.overlay.stop()
+        except Exception:
+            pass
+        try:
             if self.tray:
                 self.tray.stop()
         except Exception:
@@ -1260,8 +1378,9 @@ class App:
         self._preview_job = self.root.after(40, self.refresh_preview)
         if self._push_job:
             self.root.after_cancel(self._push_job)
-        do_push = push and self.analysis is not None and self.preview_src != "demo"
-        self._push_job = self.root.after(700, lambda: (self._clear_push(), self.save_config_quiet(),
+        overlay_mode = self.cfg["output"] == "overlay"
+        do_push = (push or overlay_mode) and self.analysis is not None and self.preview_src != "demo"
+        self._push_job = self.root.after(120 if overlay_mode else 700, lambda: (self._clear_push(), self.save_config_quiet(),
                                                        self.run_bg(self.push_to_game) if do_push else None))
 
     def _clear_push(self):
@@ -1348,6 +1467,7 @@ class App:
         self._hotkey_map = {}
         for combo, fn in [(self.cfg["hotkey_capture"], self.capture),
                           (self.cfg["hotkey_layout"], self.toggle_layout),
+                          (self.cfg["hotkey_toggle"], self.toggle_visibility),
                           (self.cfg["hotkey_clear"], self.clear_layer)]:
             if combo:
                 self._hotkey_map[self.split_combo(combo)] = fn
@@ -1394,6 +1514,15 @@ class App:
         sound.play(kind, self.cfg["sound_volume"], self.cfg["sound"])
 
     def capture(self):
+        if self.overlay:
+            self.overlay.begin_own_capture()
+        try:
+            self._capture()
+        finally:
+            if self.overlay:
+                self.overlay.end_own_capture()
+
+    def _capture(self):
         c = self.cfg
         t0 = time.perf_counter()
         time.sleep(0.03)
@@ -1428,6 +1557,11 @@ class App:
             self.log(L("Меню TAB не распознано. Увеличьте задержку или переключите режим TAB на «удерживать».",
                        "TAB menu not detected. Increase the delay or switch TAB mode to “hold”."))
             return
+        if not self.cfg.get("layer_visible", True):
+            self.cfg["layer_visible"] = True
+            self.save_config_quiet()
+            self.ui(self.update_vis_button)
+            self.update_tray_menu()
         self.process(hud, tab, "capture")
         self.beep("ok")
         self.log(L(f"Перки сняты за {int((time.perf_counter() - t0) * 1000)} мс.",
@@ -1457,6 +1591,9 @@ class App:
         self.show_preview(core.composite_preview(hud, layer))
 
     def push_to_game(self):
+        if not self.cfg.get("layer_visible", True) and self.preview_src != "demo":
+            self.set_visibility(True)
+            return
         if self.preview_src == "demo":
             self.log(L("В игру отправляется только настоящий захват или тест на своих скриншотах.",
                        "Only a real capture or your own screenshots can be sent to the game."))
@@ -1480,10 +1617,58 @@ class App:
             self.publish(self.current_layer())
 
     def clear_layer(self):
-        self.publish(np.zeros((8, 8, 4), np.uint8))
+        if self.cfg["output"] == "overlay":
+            self.overlay.clear()
+        else:
+            self.publish(np.zeros((8, 8, 4), np.uint8))
         self.log(L("Слой очищен.", "Layer cleared."))
 
     def publish(self, layer_bgra: np.ndarray):
+        if not self.cfg.get("layer_visible", True):
+            return                       # оверлей выключен — новый слой покажем при включении
+        if self.cfg["output"] == "overlay":
+            self.publish_overlay(layer_bgra)
+        else:
+            self.publish_reshade(layer_bgra)
+
+    def update_vis_button(self):
+        if not getattr(self, "btn_vis", None):
+            return
+        on = self.cfg.get("layer_visible", True)
+        self.btn_vis.configure(text=("● " + L("Выключить оверлей", "Turn overlay off")) if on
+                               else ("○ " + L("Включить оверлей", "Turn overlay on")),
+                               style="Accent.TButton" if on else "TButton")
+
+    def set_visibility(self, visible: bool, quiet=False):
+        self.cfg["layer_visible"] = bool(visible)
+        self.save_config_quiet()
+        self.ui(self.update_vis_button)
+        self.update_tray_menu()
+        if visible:
+            layer = self.current_layer() if self.analysis and self.preview_src != "demo" else None
+            if layer is not None:
+                self.publish(layer)
+        else:
+            if self.cfg["output"] == "overlay":
+                self.overlay.clear()
+            elif self.game_ready():
+                self.publish_reshade(np.zeros((8, 8, 4), np.uint8), quiet=True)
+        if not quiet:
+            self.log(L("Оверлей включён.", "Overlay on.") if visible else L("Оверлей выключен.", "Overlay off."))
+
+    def toggle_visibility(self):
+        self.set_visibility(not self.cfg.get("layer_visible", True))
+        self.beep("ok")
+
+    def publish_overlay(self, layer_bgra: np.ndarray):
+        x, y, w, h = monitor_rect(self.cfg["monitor"])
+        if layer_bgra.shape[1] != w or layer_bgra.shape[0] != h:
+            # слой посчитан для разрешения игры — растягиваем на монитор (игра в «без рамки» занимает весь экран)
+            layer_bgra = cv2.resize(layer_bgra, (w, h), interpolation=cv2.INTER_LINEAR)
+        self.overlay.show(layer_bgra, x, y)
+        self.log(L("Перки показаны поверх игры.", "Perks shown over the game."))
+
+    def publish_reshade(self, layer_bgra: np.ndarray, quiet=False):
         if not self.game_ready():
             self.log(L("Папка игры с ReShade не указана — слой не записан (только превью).",
                        "Game folder with ReShade not set — layer not written (preview only)."))
@@ -1508,7 +1693,8 @@ class App:
         if self.cfg["reload_key"]:
             time.sleep(0.05)
             tap(self.cfg["reload_key"])
-        self.log(L("Слой обновлён в игре.", "Layer updated in game."))
+        if not quiet:
+            self.log(L("Слой обновлён в игре.", "Layer updated in game."))
 
     # ------------------------------------------------------------ тест, отчёт, отзывы
     def test_from_files(self):
@@ -1629,7 +1815,7 @@ class Wizard:
             tk.Label(head, image=a._logo_wiz, bg=C["bg"]).pack(side="left", padx=(0, 14))
         tb = ttk.Frame(head); tb.pack(side="left")
         ttk.Label(tb, text=L("ДОБРО ПОЖАЛОВАТЬ", "WELCOME"), style="Head.TLabel").pack(anchor="w")
-        steps = [L("Игра", "Game"), L("ReShade", "ReShade"), L("Проверка", "Test")]
+        steps = [L("Игра", "Game"), L("Режим", "Mode"), L("Проверка", "Test")]
         sr = ttk.Frame(tb); sr.pack(anchor="w", pady=(4, 0))
         for i, s in enumerate(steps):
             tk.Label(sr, text=f" {i + 1}. {s} ", bg=C["accent"] if i == self.step else C["panel"],
@@ -1678,6 +1864,30 @@ class Wizard:
 
     def page1(self, f):
         a = self.app
+        self.line(f, L("Как показывать перки?", "How should the perks be shown?"))
+        var = tk.StringVar(value=a.cfg["output"])
+
+        def pick():
+            if var.get() != a.cfg["output"]:
+                a.var_output.set(var.get())
+                a.on_output_changed()
+                self.win.lift()
+                self.render()
+        ttk.Radiobutton(f, text=L("Через ReShade — перки внутри игры", "Via ReShade — perks drawn inside the game"),
+                        value="reshade", variable=var, command=pick).pack(anchor="w", pady=1)
+        ttk.Radiobutton(f, text=L("Окном поверх игры — без ReShade, ничего ставить не нужно",
+                                  "Overlay window — no ReShade, nothing to install"),
+                        value="overlay", variable=var, command=pick).pack(anchor="w", pady=1)
+        tk.Frame(f, bg=C["border"], height=1).pack(fill="x", pady=8)
+        if a.cfg["output"] == "overlay":
+            self.line(f, L("Готово, ReShade не нужен. Включите в настройках DBD режим «Оконный без рамки» (Borderless) — "
+                           "в полноэкранном режиме окно поверх игры не видно.",
+                           "Done, no ReShade needed. Set DBD's display mode to “Borderless windowed” — "
+                           "the overlay can't be seen in exclusive fullscreen."))
+            ttk.Checkbutton(f, text=L("Скрывать перки от записи и стрима (OBS, Discord)", "Hide the perks from recording and streaming (OBS, Discord)"),
+                            variable=a.bind_cfg(tk.BooleanVar(value=a.cfg["overlay_hide_capture"]), "overlay_hide_capture", bool,
+                                                after=lambda: a.overlay.set_hide_from_capture(a.cfg["overlay_hide_capture"]))).pack(anchor="w", pady=(6, 0))
+            return
         if not a.game_ready():
             self.line(f, L("ReShade не найден в папке игры. Установите ReShade (версию БЕЗ поддержки аддонов) "
                            "для DeadByDaylight-Win64-Shipping.exe, затем вернитесь к этому шагу.",
@@ -1701,7 +1911,7 @@ class Wizard:
     def page2(self, f):
         a = self.app
         self.line(f, L("Проверим в игре:", "Let's test it in game:"))
-        self.line(f, L("1. Запустите матч в режиме «Оконный без рамки».\n"
+        self.line(f, L("1. Запустите матч в режиме «Оконный без рамки» (Borderless).\n"
                        f"2. Нажмите {pretty_key(a.cfg['hotkey_capture'])} — программа сама откроет и закроет TAB.\n"
                        "3. Услышите короткий звук «готово», и перки появятся рядом с аватарками.",
                        "1. Start a match in “Borderless windowed” mode.\n"
