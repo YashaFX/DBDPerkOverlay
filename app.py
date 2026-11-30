@@ -32,7 +32,7 @@ import sound
 from i18n import L, set_lang
 
 APP_NAME = "DBD Perk Layer"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 # Куда игроки шлют отзывы: "владелец/репозиторий" на GitHub. Пусто — отчёт просто сохраняется в папку.
 FEEDBACK_REPO = "YashaFX/DBDPerkOverlay"
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -104,6 +104,10 @@ SCAN = {
     # расширенные клавиши (E0)
     "home": 0xE047, "end": 0xE04F, "insert": 0xE052, "delete": 0xE053,
     "page up": 0xE049, "page down": 0xE051,
+    # NumPad (без префикса E0, кроме «/»)
+    "num 0": 0x52, "num 1": 0x4F, "num 2": 0x50, "num 3": 0x51, "num 4": 0x4B, "num 5": 0x4C,
+    "num 6": 0x4D, "num 7": 0x47, "num 8": 0x48, "num 9": 0x49, "num decimal": 0x53,
+    "num multiply": 0x37, "num minus": 0x4A, "num plus": 0x4E, "num divide": 0xE035,
 }
 MODS = {"ctrl": 0x1D, "shift": 0x2A, "alt": 0x38}
 
@@ -178,7 +182,19 @@ VK = {**{f"f{i}": 0x6F + i for i in range(1, 13)},
       **{chr(c): ord(chr(c).upper()) for c in range(ord("a"), ord("z") + 1)},
       **{str(d): 0x30 + d for d in range(10)},
       "tab": 0x09, "enter": 0x0D, "space": 0x20, "esc": 0x1B, "page up": 0x21, "page down": 0x22,
-      "end": 0x23, "home": 0x24, "insert": 0x2D, "delete": 0x2E, "scroll lock": 0x91, "pause": 0x13}
+      "end": 0x23, "home": 0x24, "insert": 0x2D, "delete": 0x2E, "scroll lock": 0x91, "pause": 0x13,
+      **{f"num {d}": 0x60 + d for d in range(10)},
+      "num multiply": 0x6A, "num plus": 0x6B, "num minus": 0x6D, "num decimal": 0x6E, "num divide": 0x6F}
+
+# Windows VK-код NumPad -> наше имя (для назначения хоткея в окне программы)
+VK_NUMPAD = {**{0x60 + d: f"num {d}" for d in range(10)},
+             0x6A: "num multiply", 0x6B: "num plus", 0x6D: "num minus", 0x6E: "num decimal", 0x6F: "num divide"}
+# Скан-код NumPad -> наше имя (для глобальных хоткеев; работает и с выключенным NumLock)
+SCAN_NUMPAD = {0x52: "num 0", 0x4F: "num 1", 0x50: "num 2", 0x51: "num 3", 0x4B: "num 4", 0x4C: "num 5",
+               0x4D: "num 6", 0x47: "num 7", 0x48: "num 8", 0x49: "num 9", 0x53: "num decimal",
+               0x37: "num multiply", 0x4A: "num minus", 0x4E: "num plus", 0x35: "num divide"}
+KB_NAME_FIX = {"pgup": "page up", "pgdn": "page down", "prior": "page up", "next": "page down",
+               "escape": "esc", "return": "enter", "ins": "insert", "del": "delete", "scrolllock": "scroll lock"}
 
 
 def reshade_ini_path(game_dir: str) -> str | None:
@@ -329,10 +345,23 @@ def keysym_to_name(keysym: str) -> str | None:
     return ""          # клавиша не поддерживается
 
 
+NUM_PRETTY = {"num multiply": "Num *", "num plus": "Num +", "num minus": "Num −", "num decimal": "Num .",
+              "num divide": "Num /"}
+
+
 def pretty_key(combo: str) -> str:
     if not combo:
         return L("— нет —", "— none —")
-    return " + ".join(p.strip().upper() if len(p.strip()) <= 3 else p.strip().title() for p in combo.split("+"))
+    out = []
+    for p in combo.split("+"):
+        p = p.strip()
+        if p in NUM_PRETTY:
+            out.append(NUM_PRETTY[p])
+        elif p.startswith("num "):
+            out.append("Num " + p[4:])
+        else:
+            out.append(p.upper() if len(p) <= 3 else p.title())
+    return " + ".join(out)
 
 
 # ======================================================================
@@ -346,6 +375,9 @@ class App:
         self.preview_src = ""
         self.fx_rev = 0
         self.hotkey_handles = []
+        self._hotkey_map = {}
+        self._kb_hook = None
+        self._kb_down = set()
         self._preview_job = None
         self._push_job = None
         self._uiq = queue.Queue()
@@ -486,6 +518,15 @@ class App:
             return
         key, btn = self._capturing_key
         name = keysym_to_name(e.keysym)
+        if sys.platform == "win32" and getattr(e, "keycode", None) in VK_NUMPAD:
+            name = VK_NUMPAD[e.keycode]          # NumPad отличаем от цифр верхнего ряда
+        elif e.keysym.startswith("KP_"):          # NumPad по имени (в т.ч. с выключенным NumLock)
+            kp = e.keysym[3:].lower()
+            name = {"multiply": "num multiply", "add": "num plus", "subtract": "num minus",
+                    "decimal": "num decimal", "delete": "num decimal", "divide": "num divide",
+                    "insert": "num 0", "end": "num 1", "down": "num 2", "next": "num 3", "left": "num 4",
+                    "begin": "num 5", "right": "num 6", "home": "num 7", "up": "num 8", "prior": "num 9",
+                    "enter": ""}.get(kp, f"num {kp}" if kp.isdigit() else name)
         if name is None:            # нажали только модификатор — ждём основную клавишу
             return "break"
         if name == "esc":
@@ -1283,16 +1324,20 @@ class App:
 
     # ------------------------------------------------------------ хоткеи
     def remove_hotkeys(self):
-        try:
-            import keyboard
-        except ImportError:
-            return
-        for h in self.hotkey_handles:
-            try:
-                keyboard.remove_hotkey(h)
-            except Exception:
-                pass
-        self.hotkey_handles = []
+        self._hotkey_map = {}
+
+    @staticmethod
+    def event_key_name(ev) -> str:
+        """Имя клавиши из события keyboard. NumPad определяется по скан-коду — не путается с цифрами."""
+        if getattr(ev, "is_keypad", False) and ev.scan_code in SCAN_NUMPAD:
+            return SCAN_NUMPAD[ev.scan_code]
+        name = (ev.name or "").lower()
+        return KB_NAME_FIX.get(name, name)
+
+    @staticmethod
+    def split_combo(combo: str):
+        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+        return frozenset(p for p in parts[:-1] if p in ("ctrl", "shift", "alt")), (parts[-1] if parts else "")
 
     def apply_hotkeys(self):
         try:
@@ -1300,16 +1345,36 @@ class App:
         except ImportError:
             self.log(L("Модуль keyboard не установлен — хоткеи не работают.", "keyboard module missing — hotkeys disabled."))
             return
-        self.remove_hotkeys()
-        binds = [(self.cfg["hotkey_capture"], lambda: self.run_bg(self.capture)),
-                 (self.cfg["hotkey_layout"], lambda: self.run_bg(self.toggle_layout)),
-                 (self.cfg["hotkey_clear"], lambda: self.run_bg(self.clear_layer))]
-        for key, fn in binds:
-            if key:
-                try:
-                    self.hotkey_handles.append(keyboard.add_hotkey(key, fn))
-                except Exception as e:
-                    self.log(L(f"Не удалось назначить хоткей '{key}': ", f"Could not bind hotkey '{key}': ") + str(e))
+        self._hotkey_map = {}
+        for combo, fn in [(self.cfg["hotkey_capture"], self.capture),
+                          (self.cfg["hotkey_layout"], self.toggle_layout),
+                          (self.cfg["hotkey_clear"], self.clear_layer)]:
+            if combo:
+                self._hotkey_map[self.split_combo(combo)] = fn
+        if getattr(self, "_kb_hook", None) is None:
+            self._kb_down = set()
+            try:
+                self._kb_hook = keyboard.hook(self._on_global_key)
+            except Exception as e:
+                self._kb_hook = None
+                self.log(L("Не удалось включить хоткеи: ", "Could not enable hotkeys: ") + str(e))
+
+    def _on_global_key(self, ev):
+        try:
+            import keyboard
+            name = self.event_key_name(ev)
+            if ev.event_type == "up":
+                self._kb_down.discard(name)
+                return
+            if name in self._kb_down or self._capturing_key:     # автоповтор при удержании / идёт назначение
+                return
+            self._kb_down.add(name)
+            mods = frozenset(m for m in ("ctrl", "shift", "alt") if keyboard.is_pressed(m))
+            fn = self._hotkey_map.get((mods, name))
+            if fn:
+                self.run_bg(fn)
+        except Exception:
+            pass
 
     def run_bg(self, fn):
         def wrapper():
