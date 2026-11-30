@@ -25,7 +25,7 @@ python -m pip install --upgrade pip --quiet
 python -m pip install -r requirements.txt pyinstaller --quiet || goto :fail
 
 rem --- 3. Build one portable exe ---
-python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --hidden-import pystray._win32 app.py || goto :fail
+python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --hidden-import pystray._win32 --hidden-import overlay app.py || goto :fail
 
 echo.
 echo ==========================================================
