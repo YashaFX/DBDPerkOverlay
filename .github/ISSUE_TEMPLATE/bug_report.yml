@@ -1,0 +1,26 @@
+name: "Проблема / Bug"
+description: "Что-то не работает / Something doesn't work"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо! Нажмите в программе **Настройки → Отчёт для автора** и перетащите zip-файл в поле ниже.
+        Thanks! In the app press **Settings → Report for the author** and drag the zip file below.
+  - type: textarea
+    id: what
+    attributes:
+      label: "Что случилось? / What happened?"
+      placeholder: "Нажал F8 — перки встали не у тех игроков…"
+    validations:
+      required: true
+  - type: input
+    id: scale
+    attributes:
+      label: "Разрешение и масштаб интерфейса в игре / Resolution and UI scale"
+      placeholder: "1920x1080, 80%"
+  - type: textarea
+    id: report
+    attributes:
+      label: "Отчёт (zip) / Report (zip)"
+      description: "Перетащите сюда файл DBDPerkLayer_report_….zip / Drag the report zip here"
