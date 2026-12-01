@@ -104,9 +104,13 @@ if sys.platform == "win32":
 class Overlay:
     """Прозрачное окно поверх игры. Все методы можно вызывать из любого потока."""
 
-    CLASS_NAME = "DBDPerkLayerOverlay"
-
-    def __init__(self):
+    def __init__(self, class_name="DBDPerkLayerOverlay", always_hide_capture=False, visible_check=None):
+        """visible_check() -> bool: можно ли сейчас показывать окно (например, только когда игра активна)."""
+        self.CLASS_NAME = class_name
+        self.always_hide_capture = always_hide_capture
+        self.visible_check = visible_check
+        self._shown = False
+        self._ticks = 0
         self.available = sys.platform == "win32"
         self.hwnd = None
         self._thread = None
@@ -140,7 +144,7 @@ class Overlay:
         ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(ex, self.CLASS_NAME, "DBD Perk Layer overlay", WS_POPUP,
                                            0, 0, 1, 1, None, None, hinst, None)
-        user32.SetTimer(self.hwnd, 1, 1500, None)      # периодически поднимаемся наверх
+        user32.SetTimer(self.hwnd, 1, 250, None)       # следим за активным окном и держимся наверху
         self._apply_affinity()
         self._ready.set()
         msg = MSG()
@@ -157,7 +161,9 @@ class Overlay:
                 self._apply_affinity()
                 return 0
             if msg == WM_TIMER:
-                if self._last is not None:
+                self._ticks += 1
+                self._sync_visible()
+                if self._shown and self._ticks % 6 == 0:
                     user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 return 0
             if msg == WM_CLOSE:
@@ -170,6 +176,26 @@ class Overlay:
             pass
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    # ---------------------------------------------------------------- видимость
+    def _allowed(self) -> bool:
+        if self.visible_check is None:
+            return True
+        try:
+            return bool(self.visible_check())
+        except Exception:
+            return True
+
+    def _sync_visible(self):
+        """Показываем окно, только когда есть что показать и игра (или наша программа) на переднем плане."""
+        # во время нашего снимка на старой Windows (нет исключения из захвата) окно прячем
+        hidden_for_capture = self._capture_guard > 0 and not self.capture_exclusion_supported
+        want = self._last is not None and not hidden_for_capture and self._allowed()
+        if want != self._shown and self.hwnd:
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if want else SW_HIDE)
+            if want:
+                user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            self._shown = want
+
     # ---------------------------------------------------------------- рисование
     def _flush(self):
         with self._lock:
@@ -179,6 +205,7 @@ class Overlay:
         img, x, y = job
         if img is None:
             user32.ShowWindow(self.hwnd, SW_HIDE)
+            self._shown = False
             return
         h, w = img.shape[:2]
         screen = user32.GetDC(None)
@@ -196,8 +223,8 @@ class Overlay:
             user32.UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(wintypes.POINT(x, y)),
                                        ctypes.byref(wintypes.SIZE(w, h)), mem,
                                        ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(blend), ULW_ALPHA)
-            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
-            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            self._shown = False
+            self._sync_visible()
         finally:
             gdi32.SelectObject(mem, old)
             gdi32.DeleteObject(hbmp)
@@ -248,7 +275,8 @@ class Overlay:
     def _apply_affinity(self):
         if not self.hwnd:
             return
-        want = WDA_EXCLUDEFROMCAPTURE if (self._hide_from_capture or self._capture_guard > 0) else WDA_NONE
+        hide = self._hide_from_capture or self.always_hide_capture or self._capture_guard > 0
+        want = WDA_EXCLUDEFROMCAPTURE if hide else WDA_NONE
         ok = user32.SetWindowDisplayAffinity(self.hwnd, want)
         if want == WDA_EXCLUDEFROMCAPTURE:
             self.capture_exclusion_supported = bool(ok)
@@ -264,16 +292,16 @@ class Overlay:
             return
         self._capture_guard += 1
         self._apply_affinity_sync()
-        if not self.capture_exclusion_supported and self._last is not None:
+        if not self.capture_exclusion_supported and self._shown:
             user32.ShowWindow(self.hwnd, SW_HIDE)          # старая Windows: просто прячем на миг
+            self._shown = False
 
     def end_own_capture(self):
         if not (self.available and self.hwnd):
             return
         self._capture_guard = max(0, self._capture_guard - 1)
         self._apply_affinity_sync()
-        if not self.capture_exclusion_supported and self._last is not None:
-            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        user32.PostMessageW(self.hwnd, WM_TIMER, 1, 0)     # окно само решит, показываться ли
 
     def _apply_affinity_sync(self):
         # SetWindowDisplayAffinity можно вызывать только из потока окна — шлём сообщение и ждём

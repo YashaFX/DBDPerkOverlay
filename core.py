@@ -248,7 +248,7 @@ def tab_looks_open(tab_bgr: np.ndarray, g: Geometry, hud_bgr: np.ndarray | None 
 
 
 def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mults=None, tol_ref=None,
-                    use_names=True):
+                    use_names=True, diag=None):
     """Сопоставляет 4 аватарки из TAB с 4 слотами HUD.
     Возвращает список: slot_index -> (survivor_index, score, (x, y) центра)."""
     x0, y0 = g.hud(HUD_SEARCH[0], HUD_SEARCH[1])
@@ -288,7 +288,7 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
              if not (survivors and survivors[0].get("self")) or p[0] == 0]
 
     # слот, где аватарку не узнать (на её месте значок крюка/смерти/побега), — решают ники
-    name_w = [NAME_WEIGHT if score[:, j].max() >= 0.6 else NAME_WEIGHT_WEAK for j in range(4)]
+    name_w = [NAME_WEIGHT if score[:, j].max() >= PORTRAIT_SURE else NAME_WEIGHT_WEAK for j in range(4)]
 
     def total(p, names=None):
         t = sum(score[p[j], j] for j in range(4))
@@ -314,6 +314,13 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
                 best, names_decided = nbest, True
             else:
                 best = max(perms, key=lambda p: total(p, names_used))
+    if names_used is not None:
+        for j, i in enumerate(best):
+            if names_used[i, j] >= NAME_SURE:      # ник на HUD прочитан уверенно — пригодится для показа
+                survivors[i]["hud_name"] = names_used.hud_names[j]
+    if diag is not None:
+        diag.update(slot_diagnostics(score, names_used, best, survivors))
+        diag["names_decided"] = names_decided
     result = []
     for j in range(4):
         i = best[j]
@@ -335,10 +342,102 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
     return result
 
 
-AMBIGUOUS_MARGIN = 0.08     # если вторая по качеству расстановка почти так же хороша — смотрим ники
 NAME_WEIGHT = 0.35          # вес совпадения ников относительно совпадения аватарок
-NAME_WEIGHT_WEAK = 1.0
-NAME_SURE = 0.8             # ник прочитан уверенно — расстановка по никам главнее аватарок      # …в слоте, где аватарка не узнаётся
+NAME_WEIGHT_WEAK = 1.0      # …в слоте, где аватарка не узнаётся
+NAME_SURE = 0.8             # ник прочитан уверенно — расстановка по никам главнее аватарок
+PORTRAIT_SURE = 0.8         # аватарка узнана уверенно (настоящие ~0.9–0.96, случайные совпадения с фоном — до ~0.7)
+
+
+def slot_diagnostics(score, names, best, survivors):
+    """Насколько можно доверять расстановке: по каждому слоту HUD — узнали ли аватарку или ник уверенно.
+    hud_ready=False — на HUD не видно ни одной аватарки и ни одного ника (интерфейс матча ещё не загрузился)."""
+    def judge(j, rivals):
+        """Уверены ли, что в слоте j именно строка best[j], если соперничать могут только строки rivals."""
+        i = best[j]
+        if not rivals:
+            return True, "forced"               # остальные строки уже точно стоят в других слотах
+        s = float(score[i, j])
+        others = max(float(score[k, j]) for k in rivals)
+        port_ok = s >= PORTRAIT_SURE and s - others >= 0.06
+        name_ok = False
+        if names is not None:
+            n = float(names[i, j])
+            n_others = max(float(names[k, j]) for k in rivals)
+            name_ok = n >= NAME_SURE and n - n_others >= 0.2
+        if name_ok or port_ok:
+            return True, "name" if name_ok else "portrait"
+        return False, ("twin" if s >= PORTRAIT_SURE else "covered")   # twin — одинаковые персонажи
+
+    reliable, why = [False] * 4, [""] * 4
+    for j in range(4):
+        if survivors[best[j]].get("self"):
+            reliable[j], why[j] = True, "self"  # своя строка всегда в верхнем слоте
+    # Исключение: строку, которая уже точно стоит в другом слоте, в соперники не берём.
+    # Так одинаковые персонажи (например, вы и бот — оба Рипли) не дают ложного «не уверен».
+    changed = True
+    while changed:
+        changed = False
+        for j in range(4):
+            if reliable[j]:
+                continue
+            locked = {best[k] for k in range(4) if reliable[k] and k != j}
+            rivals = [k for k in range(4) if k != best[j] and k not in locked]
+            ok, w = judge(j, rivals)
+            why[j] = w
+            if ok:
+                reliable[j] = True
+                changed = True
+    ready = any(float(score[:, j].max()) >= PORTRAIT_SURE for j in range(4))
+    if names is not None:
+        ready = ready or any(float(names[:, j].max()) >= 0.6 for j in range(4))
+    conf = sum(max(float(score[best[j], j]), float(names[best[j], j]) if names is not None else 0.0)
+               for j in range(4))
+    return {"reliable": reliable, "why": why, "hud_ready": ready, "confidence": conf,
+            "quality": sum(reliable), "best": list(best)}
+
+
+def tab_signature(survivors):
+    """Отпечаток матча: ник + уменьшенные иконки перков каждой строки TAB.
+    Посреди матча перки поменяться не могут, а ники уникальны — так отличаем «тот же матч» от новой катки,
+    даже если все играют одними и теми же персонажами."""
+    rows = []
+    for sv in survivors:
+        icons = []
+        for p in sv["perks"]:
+            if p is None:
+                icons.append(None)
+            else:
+                a = p[:, :, 3:4].astype(np.float32) / 255
+                gray = cv2.cvtColor((p[:, :, :3] * a).astype(np.uint8), cv2.COLOR_BGR2GRAY)
+                icons.append(cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32))
+        rows.append({"name": sv.get("name") or "", "icons": icons})
+    return rows
+
+
+def _row_same(a, b) -> bool:
+    for x, y in zip(a["icons"], b["icons"]):
+        if (x is None) != (y is None):
+            return False
+        if x is not None and float(np.abs(x - y).mean()) > 18:
+            return False
+    if a["name"] and b["name"]:
+        import ocr
+        return ocr.similarity(a["name"], b["name"]) >= 0.7
+    return True
+
+
+def same_match(old_sig, new_sig) -> bool:
+    """Тот же матч: у 3–4 строк совпадают и ник, и перки (строки TAB могут идти в другом порядке)."""
+    if not old_sig or not new_sig:
+        return False
+    hits, used = 0, set()
+    for r in new_sig:
+        for k, o in enumerate(old_sig):
+            if k not in used and _row_same(r, o):
+                used.add(k)
+                hits += 1
+                break
+    return hits >= 3
 
 
 class _NameMatrix(np.ndarray):
@@ -487,6 +586,13 @@ def tab_open_any(tab_bgr, hud_bgr=None, scales=SCALE_CANDIDATES):
     return True
 
 
+def tab_probably_open(tab_bgr) -> bool:
+    """Мягкая проверка «похоже, меню TAB открыто, но уверенно распознать не вышло» —
+    чтобы не оставить меню открытым в игре после неудачного снимка."""
+    _, sc, ratio = detect_menu_scale(tab_bgr)
+    return sc >= 0.10 and ratio >= 1.25
+
+
 def detect_scales(hud_bgr, tab_bgr, candidates=SCALE_CANDIDATES, hint=None):
     """Масштаб меню — по ромбам перков; масштаб HUD — по тому, где лучше совпали аватарки."""
     h, w = hud_bgr.shape[:2]
@@ -502,17 +608,27 @@ def detect_scales(hud_bgr, tab_bgr, candidates=SCALE_CANDIDATES, hint=None):
         return sum(sc for _, sc, _ in res) / 4
 
     order = list(candidates)
+    scores = {}
     if hint and hint in order:      # прошлый удачный масштаб HUD — первым
-        sc = total(hint)
-        if sc >= 0.8:
-            return mk, hint, sc
-    best = max(((total(hk), hk) for hk in order))
-    return mk, best[1], best[0]
+        scores[hint] = total(hint)
+        if scores[hint] >= 0.8:
+            return mk, hint, scores[hint]
+    for hk in order:
+        if hk not in scores:
+            scores[hk] = total(hk)
+    best = max(order, key=lambda hk: scores[hk])
+    # Аватарки почти не узнаются (у всех значки крюка/смерти/побега) — оценки случайные.
+    # Тогда надёжнее прошлый масштаб HUD (или масштаб меню), если он не намного хуже лучшего.
+    if scores[best] < 0.5:
+        for fallback in (hint, mk):
+            if fallback in scores and scores[fallback] >= scores[best] - 0.12:
+                return mk, fallback, scores[fallback]
+    return mk, best, scores[best]
 
 
-def analyze(hud_bgr, tab_bgr, menu_scale=1.0, hud_scale=1.0, log=print, auto=False, hint=None):
+def analyze(hud_bgr, tab_bgr, menu_scale=1.0, hud_scale=1.0, log=print, auto=False, hint=None, diag=None):
     """Тяжёлая часть (вырезка + сопоставление). Результат можно перерисовывать с любым стилем.
-    auto=True — масштаб интерфейса определяется сам."""
+    auto=True — масштаб интерфейса определяется сам. diag — словарь, куда сложить оценку надёжности."""
     h, w = hud_bgr.shape[:2]
     if auto:
         menu_scale, hud_scale, sc = detect_scales(hud_bgr, tab_bgr, hint=hint)
@@ -520,7 +636,10 @@ def analyze(hud_bgr, tab_bgr, menu_scale=1.0, hud_scale=1.0, log=print, auto=Fal
         log(f"Масштаб интерфейса: меню {round(menu_scale * 100)}%, HUD {round(hud_scale * 100)}%  (уверенность {sc:.2f})")
     g = Geometry(w, h, menu_scale, hud_scale)
     survivors = extract_tab(tab_bgr, g)
-    mapping = match_portraits(hud_bgr, survivors, g, log)
+    mapping = match_portraits(hud_bgr, survivors, g, log, diag=diag)
+    if diag is not None:
+        # перки в TAB есть хотя бы у одного тиммейта (иначе меню ещё не прогрузилось)
+        diag["tab_loaded"] = any(p is not None for sv in survivors if not sv.get("self") for p in sv["perks"])
     for slot, (i, sc, _) in enumerate(mapping):
         log(f"  HUD слот {slot + 1} <- строка TAB {i + 1}  (совпадение {sc:.2f})")
     return g, survivors, mapping

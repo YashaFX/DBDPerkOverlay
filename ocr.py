@@ -1,8 +1,8 @@
 """
 Чтение ников (Tesseract OCR) — чтобы различать одинаковых персонажей.
 
-Используется только в спорных случаях: когда аватарки не дают однозначного ответа
-(два одинаковых персонажа, красные полосы ранений и т.п.).
+Ники сверяются при каждом снимке: аватарку на HUD часто закрывает значок крюка/смерти,
+а у одинаковых персонажей аватарки совпадают. Ник уникален.
 Tesseract лежит внутри программы (папка tesseract/), ставить ничего не нужно.
 """
 from __future__ import annotations
@@ -138,7 +138,20 @@ def prep_hud_name_mask(crop_bgr, s_max=45, v_min=160):
     return 255 - cv2.resize(m, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
 
 
+def prep_hud_name_tophat(crop_bgr):
+    """Ник на ярком цветном фоне (жёлтая разметка, огонь): у белого текста высокий минимальный канал,
+    у жёлтого/оранжевого фона — низкий. Выделяем светлые штрихи «цилиндром» и бинаризуем."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return None
+    mn = crop_bgr.min(axis=2)
+    k = max(9, int(round(crop_bgr.shape[0] * 0.3)) | 1)
+    th = cv2.morphologyEx(mn, cv2.MORPH_TOPHAT, np.ones((k, k), np.uint8))
+    _, t = cv2.threshold(th, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return 255 - cv2.resize(t, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+
+
 HUD_VARIANTS = [
+    lambda c: prep_hud_name_tophat(c),
     lambda c: prep_hud_name_mask(c, 60, 140),
     lambda c: prep_hud_name_mask(c, 35, 180),
     lambda c: prep_hud_name(c),
@@ -195,3 +208,26 @@ def similarity(a: str, b: str) -> float:
     if da and db:
         r += 0.5 if da == db else -0.4
     return max(0.0, r)
+
+
+def clean_nick(name: str, ref: str | None = None) -> str:
+    """Ник для показа в окне: без пинга в конце и без мусора от соседних надписей в начале.
+    ref — тот же ник, прочитанный на HUD: по нему отрезаем лишние слова в начале."""
+    s = re.sub(r"\s*\d+\s*(?:мс|ms|mc)\s*$", "", (name or "").strip(), flags=re.I)
+    s = re.sub(r"\s+(?:bot|вот|b0t)\b.*$", "", s, flags=re.I)
+    toks = s.split()
+    while len(toks) > 1 and (len(toks[0]) <= 2 or not re.search(r"\w", toks[0])):
+        toks.pop(0)
+    while len(toks) > 1 and (len(toks[-1]) <= 1 or not re.search(r"\w", toks[-1])):
+        toks.pop()
+    if ref and len(toks) > 1:
+        nr = normalize(ref)
+
+        def score(k):
+            cand = normalize(" ".join(toks[k:]))
+            return difflib.SequenceMatcher(None, cand, nr).ratio() if cand else 0
+        k = max(range(len(toks)), key=lambda k: (round(score(k), 3), -k))
+        if score(k) >= 0.5:
+            toks = toks[k:]
+    s = " ".join(toks).strip(" |/\\'\"`«»-_.,:;")
+    return s[:32]
