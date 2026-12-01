@@ -22,10 +22,11 @@ rem --- 2. Isolated build environment ---
 if not exist .venv\Scripts\python.exe py -3.12 -m venv .venv || py -3 -m venv .venv
 call .venv\Scripts\activate.bat
 python -m pip install --upgrade pip --quiet
-python -m pip install -r requirements.txt pyinstaller --quiet || goto :fail
+python -m pip install -r requirements.txt pyinstaller zstandard --quiet || goto :fail
+if not exist tesseract_bundle.zip python tools\fetch_tesseract.py || goto :fail
 
 rem --- 3. Build one portable exe ---
-python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --hidden-import pystray._win32 --hidden-import overlay app.py || goto :fail
+python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --add-data "tesseract_bundle.zip;." --hidden-import pystray._win32 --hidden-import overlay app.py || goto :fail
 
 echo.
 echo ==========================================================

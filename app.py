@@ -33,7 +33,7 @@ from overlay import Overlay
 from i18n import L, set_lang
 
 APP_NAME = "DBD Perk Layer"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 # Куда игроки шлют отзывы: "владелец/репозиторий" на GitHub. Пусто — отчёт просто сохраняется в папку.
 FEEDBACK_REPO = "YashaFX/DBDPerkOverlay"
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -1941,7 +1941,26 @@ class Wizard:
         self.app.build_ui()
 
 
+def selftest(hud_path, tab_path, out_path):
+    """Скрытый режим: DBDPerkLayer.exe --selftest hud.png tab.png result.txt — проверка распознавания без игры."""
+    import ocr
+    lines = []
+    try:
+        hud, tab = core.imread_unicode(hud_path), core.imread_unicode(tab_path)
+        g, sv, mp = core.analyze(hud, tab, log=lines.append, auto=True)
+        lines.append("map=" + ",".join(str(i) for i, _, _ in mp))
+        lines.append("ocr=" + str(ocr.TESS))
+    except Exception as e:
+        import traceback
+        lines.append("ERROR " + traceback.format_exc())
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def main():
+    if len(sys.argv) >= 5 and sys.argv[1] == "--selftest":
+        selftest(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
     if sys.platform == "win32":
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)

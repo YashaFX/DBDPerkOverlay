@@ -166,7 +166,7 @@ def game_running() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                              creationflags=0x08000000, timeout=5).stdout.lower()
         return any(e.lower() in out for e in GAME_EXES)
     except Exception:

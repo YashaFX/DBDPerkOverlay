@@ -21,6 +21,8 @@ TAB_ROW_Y0 = 339              # центр перков первой строк�
 TAB_ROW_STEP = 151.67         # шаг между строками выживших
 TAB_PERK_X = [993, 1065, 1138, 1210]   # центры 4 перков
 TAB_PORTRAIT_DY = -26         # аватарка чуть выше линии перков
+TAB_NAME_DY = -70             # строка с именем персонажа и ником — над перками
+TAB_NAME_X0, TAB_NAME_X1 = 1000, 1820
 TAB_PERK_SIZE = 64            # ромб перка (вершина-вершина)
 TAB_PERK_BOX = 72             # вырезаем с запасом: чёрточки уровня торчат за ромб вправо-вверх
 PORTRAIT_HALF = 28            # половина стороны шаблона лица
@@ -30,6 +32,7 @@ HUD_PORTRAIT_X = 170
 HUD_SLOT_Y = [603, 720.5, 838, 956]    # центры 4 аватарок
 HUD_SEARCH = (90, 520, 260, 1060)      # x0,y0,x1,y1 — где искать лица
 HUD_SLOT_TOL = 45                      # допуск по Y вокруг слота
+HUD_NAME_BOX = (240, 720, 20, 26)      # ник: x от/до, сдвиг вниз от центра аватарки, полувысота
 
 # ---------------------------------------------------------------- макеты слоя
 # Все величины — в эталонных пикселях 1440p относительно центра аватарки на HUD.
@@ -176,7 +179,10 @@ def extract_tab(tab_bgr: np.ndarray, g: Geometry):
                            interpolation=cv2.INTER_AREA if box > TAB_PERK_BOX else cv2.INTER_CUBIC)
             perk = cut_perk(p, TAB_PERK_SIZE)
             perks.append(None if perk_is_empty(p) else perk)
-        out.append({"portrait": portrait, "perks": perks, "self": False})
+        nx0, ny0 = g.tab(TAB_NAME_X0, ry + TAB_NAME_DY - 24)
+        nx1, ny1 = g.tab(TAB_NAME_X1, ry + TAB_NAME_DY + 24)
+        name_img = tab_bgr[max(0, int(ny0)):int(ny1), max(0, int(nx0)):int(nx1)].copy()
+        out.append({"portrait": portrait, "perks": perks, "self": False, "name_img": name_img})
     out[0]["self"] = first_row_is_self(tab_bgr, g)
     return out
 
@@ -241,7 +247,8 @@ def tab_looks_open(tab_bgr: np.ndarray, g: Geometry, hud_bgr: np.ndarray | None 
     return True
 
 
-def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mults=None, tol_ref=None):
+def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mults=None, tol_ref=None,
+                    use_names=True):
     """Сопоставляет 4 аватарки из TAB с 4 слотами HUD.
     Возвращает список: slot_index -> (survivor_index, score, (x, y) центра)."""
     x0, y0 = g.hud(HUD_SEARCH[0], HUD_SEARCH[1])
@@ -276,9 +283,25 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
                     where[i][j] = (x0 + max(cx0, 0) + ml[0] + ww / 2,
                                    y0 + max(cy0, 0) + ml[1] + hh / 2)
 
-    # Лучшая перестановка (4! = 24 варианта)
-    best = max(itertools.permutations(range(4)),
-               key=lambda p: sum(score[p[j], j] for j in range(4)))
+    # Своя строка (TAB 1, подсвечена) всегда в верхнем слоте HUD — это сразу снимает часть путаницы
+    perms = [p for p in itertools.permutations(range(4))
+             if not (survivors and survivors[0].get("self")) or p[0] == 0]
+
+    def total(p, names=None):
+        t = sum(score[p[j], j] for j in range(4))
+        if names is not None:
+            t += NAME_WEIGHT * sum(names[p[j], j] for j in range(4))
+        return t
+
+    ranked = sorted(perms, key=total, reverse=True)
+    best = ranked[0]
+    names_used = None
+    margin = total(ranked[0]) - total(ranked[1]) if len(ranked) > 1 else 9
+    weak = min(score[best[j], j] for j in range(4)) < 0.6
+    if use_names and (margin < AMBIGUOUS_MARGIN or weak):
+        names_used = name_matrix(hud_bgr, survivors, g)
+        if names_used is not None:
+            best = max(perms, key=lambda p: total(p, names_used))
     result = []
     for j in range(4):
         i = best[j]
@@ -291,7 +314,49 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
         return result
     log("Матрица совпадений (строка TAB x слот HUD):\n" +
         "\n".join("  TAB%d: " % (i + 1) + "  ".join("%.2f" % v for v in score[i]) for i in range(4)))
+    if names_used is not None:
+        log("Аватарки неоднозначны — сверяю ники:\n" +
+            "\n".join(f"  TAB{i + 1} «{survivors[i].get('name', '')}» → HUD{j + 1} «{names_used.hud_names[j]}»"
+                      for j, i in enumerate(best)))
+    elif use_names and (margin < AMBIGUOUS_MARGIN or weak):
+        log("Аватарки неоднозначны, а распознавание ников недоступно — расстановка может быть неточной.")
     return result
+
+
+AMBIGUOUS_MARGIN = 0.08     # если вторая по качеству расстановка почти так же хороша — смотрим ники
+NAME_WEIGHT = 0.35          # вес совпадения ников относительно совпадения аватарок
+
+
+class _NameMatrix(np.ndarray):
+    hud_names: list
+
+
+def name_matrix(hud_bgr, survivors, g: Geometry):
+    """Матрица похожести ников 4×4 (строка TAB × слот HUD) или None, если OCR недоступен."""
+    import ocr
+    if not ocr.available():
+        return None
+    hud_crops = []
+    for y in HUD_SLOT_Y:
+        x0, y0 = g.hud(HUD_NAME_BOX[0], y + HUD_NAME_BOX[2] - HUD_NAME_BOX[3])
+        x1, y1 = g.hud(HUD_NAME_BOX[1], y + HUD_NAME_BOX[2] + HUD_NAME_BOX[3])
+        hud_crops.append(hud_bgr[max(0, int(y0)):int(y1), max(0, int(x0)):int(x1)])
+    tab_imgs = [ocr.prep_tab_name(sv.get("name_img")) for sv in survivors]
+    texts = ocr.read_many(tab_imgs + [ocr.prep_hud_name(c) for c in hud_crops])
+    for sv, t in zip(survivors, texts[:4]):
+        sv["name"] = t
+    hud_names = texts[4:]
+    # ник на HUD не прочитался — пробуем ещё раз с другой обработкой картинки
+    retry = [j for j, t in enumerate(hud_names) if len(ocr.normalize(t)) < 3]
+    if retry:
+        again = ocr.read_many([ocr.prep_hud_name_bin(hud_crops[j]) for j in retry])
+        for j, t in zip(retry, again):
+            if len(ocr.normalize(t)) > len(ocr.normalize(hud_names[j])):
+                hud_names[j] = t
+    m = np.array([[ocr.similarity(survivors[i]["name"], hud_names[j]) for j in range(4)] for i in range(4)])
+    m = m.view(_NameMatrix)
+    m.hud_names = hud_names
+    return m
 
 
 def render_layer(survivors, mapping, g: Geometry, layout: str, style: dict | None = None,
@@ -408,7 +473,7 @@ def detect_scales(hud_bgr, tab_bgr, candidates=SCALE_CANDIDATES, hint=None):
         g = Geometry(w, h, mk, hk)
         if sv is None:
             sv = extract_tab(tab_bgr, g)
-        res = match_portraits(hud_bgr, sv, g, log=None, mults=(0.95, 1.0, 1.05), tol_ref=16)
+        res = match_portraits(hud_bgr, sv, g, log=None, mults=(0.95, 1.0, 1.05), tol_ref=16, use_names=False)
         return sum(sc for _, sc, _ in res) / 4
 
     order = list(candidates)
