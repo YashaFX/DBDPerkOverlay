@@ -33,7 +33,7 @@ from overlay import Overlay
 from i18n import L, set_lang
 
 APP_NAME = "DBD Perk Layer"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 # Куда игроки шлют отзывы: "владелец/репозиторий" на GitHub. Пусто — отчёт просто сохраняется в папку.
 FEEDBACK_REPO = "YashaFX/DBDPerkOverlay"
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))

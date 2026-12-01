@@ -128,6 +128,24 @@ def prep_hud_name(crop_bgr):
     return 255 - m
 
 
+def prep_hud_name_mask(crop_bgr, s_max=45, v_min=160):
+    """Ник на HUD — серый/белый (почти бесцветный) и светлый. Маска таких пикселей убирает траву и
+    цветной фон: остаётся чёрный текст на белом, увеличение ×4."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    m = ((hsv[:, :, 1] < s_max) & (hsv[:, :, 2] > v_min)).astype(np.uint8) * 255
+    return 255 - cv2.resize(m, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+
+
+HUD_VARIANTS = [
+    lambda c: prep_hud_name_mask(c, 60, 140),
+    lambda c: prep_hud_name_mask(c, 35, 180),
+    lambda c: prep_hud_name(c),
+    lambda c: prep_hud_name_bin(c),
+]
+
+
 def prep_hud_name_bin(crop_bgr):
     """Запасной вариант: цветная картинка, увеличенная ×3."""
     if crop_bgr is None or crop_bgr.size == 0:
@@ -153,12 +171,23 @@ def _digits(s):
     return m[-1] if m else None
 
 
+def _partial(na, nb):
+    """Лучшее совпадение короткой строки с куском длинной такой же длины (мусор по краям не мешает)."""
+    sh, lg = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(sh) < 4 or len(lg) == len(sh):
+        return 0.0
+    best = 0.0
+    for k in range(0, len(lg) - len(sh) + 1):
+        best = max(best, difflib.SequenceMatcher(None, sh, lg[k:k + len(sh)]).ratio())
+    return best * 0.95
+
+
 def similarity(a: str, b: str) -> float:
     """0…1.5: похожесть ников с учётом ошибок распознавания; совпадение цифр в конце (_01, _03) — бонус."""
     na, nb = normalize(a), normalize(b)
     if not na or not nb:
         return 0.0
-    r = difflib.SequenceMatcher(None, na, nb).ratio()
+    r = max(difflib.SequenceMatcher(None, na, nb).ratio(), _partial(na, nb))
     # частичное совпадение: короткий кусок целиком внутри длинного (HUD часто съедает первую букву)
     if min(len(na), len(nb)) >= 4 and (na[1:] in nb or nb[1:] in na):
         r = max(r, 0.85)

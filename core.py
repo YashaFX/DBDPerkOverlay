@@ -287,21 +287,33 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
     perms = [p for p in itertools.permutations(range(4))
              if not (survivors and survivors[0].get("self")) or p[0] == 0]
 
+    # слот, где аватарку не узнать (на её месте значок крюка/смерти/побега), — решают ники
+    name_w = [NAME_WEIGHT if score[:, j].max() >= 0.6 else NAME_WEIGHT_WEAK for j in range(4)]
+
     def total(p, names=None):
         t = sum(score[p[j], j] for j in range(4))
         if names is not None:
-            t += NAME_WEIGHT * sum(names[p[j], j] for j in range(4))
+            t += sum(name_w[j] * names[p[j], j] for j in range(4))
         return t
 
     ranked = sorted(perms, key=total, reverse=True)
     best = ranked[0]
     names_used = None
-    margin = total(ranked[0]) - total(ranked[1]) if len(ranked) > 1 else 9
-    weak = min(score[best[j], j] for j in range(4)) < 0.6
-    if use_names and (margin < AMBIGUOUS_MARGIN or weak):
+    names_decided = False
+    # Ники сверяем всегда (если OCR доступен): ник уникален, а аватарку на HUD часто закрывает
+    # значок крюка/ранения/смерти, и у одинаковых персонажей аватарки совпадают.
+    if use_names:
         names_used = name_matrix(hud_bgr, survivors, g)
         if names_used is not None:
-            best = max(perms, key=lambda p: total(p, names_used))
+            nbest = max(perms, key=lambda p: sum(names_used[p[j], j] for j in range(4)))
+            confident = all(names_used[nbest[j], j] >= NAME_SURE and
+                            names_used[nbest[j], j] - max([names_used[i, j] for i in range(4) if i != nbest[j]],
+                                                          default=0) >= 0.2
+                            for j in range(4) if not (survivors[nbest[j]].get("self")))
+            if confident:
+                best, names_decided = nbest, True
+            else:
+                best = max(perms, key=lambda p: total(p, names_used))
     result = []
     for j in range(4):
         i = best[j]
@@ -315,16 +327,18 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
     log("Матрица совпадений (строка TAB x слот HUD):\n" +
         "\n".join("  TAB%d: " % (i + 1) + "  ".join("%.2f" % v for v in score[i]) for i in range(4)))
     if names_used is not None:
-        log("Аватарки неоднозначны — сверяю ники:\n" +
+        log(("Расстановка по никам:\n" if names_decided else "Сверяю ники вместе с аватарками:\n") +
             "\n".join(f"  TAB{i + 1} «{survivors[i].get('name', '')}» → HUD{j + 1} «{names_used.hud_names[j]}»"
                       for j, i in enumerate(best)))
-    elif use_names and (margin < AMBIGUOUS_MARGIN or weak):
-        log("Аватарки неоднозначны, а распознавание ников недоступно — расстановка может быть неточной.")
+    elif use_names:
+        log("Распознавание ников недоступно — расстановка только по аватаркам.")
     return result
 
 
 AMBIGUOUS_MARGIN = 0.08     # если вторая по качеству расстановка почти так же хороша — смотрим ники
 NAME_WEIGHT = 0.35          # вес совпадения ников относительно совпадения аватарок
+NAME_WEIGHT_WEAK = 1.0
+NAME_SURE = 0.8             # ник прочитан уверенно — расстановка по никам главнее аватарок      # …в слоте, где аватарка не узнаётся
 
 
 class _NameMatrix(np.ndarray):
@@ -342,18 +356,29 @@ def name_matrix(hud_bgr, survivors, g: Geometry):
         x1, y1 = g.hud(HUD_NAME_BOX[1], y + HUD_NAME_BOX[2] + HUD_NAME_BOX[3])
         hud_crops.append(hud_bgr[max(0, int(y0)):int(y1), max(0, int(x0)):int(x1)])
     tab_imgs = [ocr.prep_tab_name(sv.get("name_img")) for sv in survivors]
-    texts = ocr.read_many(tab_imgs + [ocr.prep_hud_name(c) for c in hud_crops])
+    texts = ocr.read_many(tab_imgs + [ocr.prep_hud_name_mask(cr) for cr in hud_crops])
     for sv, t in zip(survivors, texts[:4]):
         sv["name"] = t
-    hud_names = texts[4:]
-    # ник на HUD не прочитался — пробуем ещё раз с другой обработкой картинки
-    retry = [j for j, t in enumerate(hud_names) if len(ocr.normalize(t)) < 3]
+    hud_texts = [[t] for t in texts[4:]]          # по несколько прочтений на слот HUD
+
+    def sim_matrix():
+        return np.array([[max(ocr.similarity(survivors[i]["name"], t) for t in hud_texts[j])
+                          for j in range(4)] for i in range(4)])
+
+    m = sim_matrix()
+    # слот, где ник не похож ни на один из TAB, — пробуем другие обработки картинки
+    retry = [j for j in range(4) if m[:, j].max() < 0.75]
     if retry:
-        again = ocr.read_many([ocr.prep_hud_name_bin(hud_crops[j]) for j in retry])
-        for j, t in zip(retry, again):
-            if len(ocr.normalize(t)) > len(ocr.normalize(hud_names[j])):
-                hud_names[j] = t
-    m = np.array([[ocr.similarity(survivors[i]["name"], hud_names[j]) for j in range(4)] for i in range(4)])
+        jobs = [(j, f) for j in retry for f in ocr.HUD_VARIANTS]
+        again = ocr.read_many([f(hud_crops[j]) for j, f in jobs])
+        for (j, _), t in zip(jobs, again):
+            if t:
+                hud_texts[j].append(t)
+        m = sim_matrix()
+    hud_names = []
+    for j in range(4):
+        i = int(m[:, j].argmax())
+        hud_names.append(max(hud_texts[j], key=lambda t: ocr.similarity(survivors[i]["name"], t)))
     m = m.view(_NameMatrix)
     m.hud_names = hud_names
     return m
