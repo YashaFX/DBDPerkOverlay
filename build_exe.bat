@@ -26,7 +26,7 @@ python -m pip install -r requirements.txt pyinstaller zstandard --quiet || goto 
 if not exist tesseract_bundle.zip python tools\fetch_tesseract.py || goto :fail
 
 rem --- 3. Build one portable exe ---
-python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --add-data "tesseract_bundle.zip;." --hidden-import pystray._win32 --hidden-import overlay --hidden-import winutil app.py || goto :fail
+python -m PyInstaller --noconfirm --onefile --windowed --name DBDPerkLayer --icon icon.ico --add-data "shaders;shaders" --add-data "demo;demo" --add-data "assets;assets" --add-data "icon.ico;." --add-data "tesseract_bundle.zip;." --hidden-import pystray._win32 --hidden-import overlay --hidden-import winutil --hidden-import obs_server --hidden-import matchwatch app.py || goto :fail
 
 echo.
 echo ==========================================================

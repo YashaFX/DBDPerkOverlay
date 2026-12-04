@@ -321,6 +321,9 @@ def match_portraits(hud_bgr: np.ndarray, survivors, g: Geometry, log=print, mult
     if diag is not None:
         diag.update(slot_diagnostics(score, names_used, best, survivors))
         diag["names_decided"] = names_decided
+        if names_used is not None:
+            # в скольких слотах HUD прочитан ник, совпавший с ником из TAB (0 — похоже, в игре скрыты ники)
+            diag["hud_names_seen"] = sum(1 for j in range(4) if float(names_used[:, j].max()) >= NAME_SURE)
     result = []
     for j in range(4):
         i = best[j]

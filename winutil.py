@@ -145,6 +145,61 @@ def listen_show_requests(callback):
     threading.Thread(target=loop, name="show-requests", daemon=True).start()
 
 
+# ------------------------------------------------------------------ обновление
+_READY_NAME = "DBDPerkLayer_update_ready"
+
+
+def update_ready_event():
+    """Старая версия создаёт это событие перед запуском новой и ждёт его (дескриптор или None)."""
+    if not WIN:
+        return None
+    return kernel32.CreateEventW(None, True, False, _READY_NAME) or None
+
+
+def wait_handle(h, ms: int) -> bool:
+    return bool(WIN and h) and kernel32.WaitForSingleObject(h, int(ms)) == 0
+
+
+def close_handle(h):
+    if WIN and h:
+        kernel32.CloseHandle(h)
+
+
+def signal_update_ready():
+    """Новая версия после обновления: «я запустилась» — старая может закрываться."""
+    if not WIN:
+        return
+    h = kernel32.OpenEventW(0x0002, False, _READY_NAME)
+    if h:
+        kernel32.SetEvent(h)
+        kernel32.CloseHandle(h)
+
+
+def work_area():
+    """Рабочая область основного монитора (без панели задач): (x, y, w, h) в пикселях или None."""
+    if not WIN:
+        return None
+    try:
+        r = wintypes.RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):    # SPI_GETWORKAREA
+            return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        pass
+    return None
+
+
+def virtual_screen():
+    """Все мониторы вместе: (x, y, w, h) или None."""
+    if not WIN:
+        return None
+    try:
+        x, y = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+        w, h = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+        return (x, y, w, h) if w > 0 and h > 0 else None
+    except Exception:
+        return None
+
+
 # ------------------------------------------------------------------ режим экрана DBD
 def dbd_fullscreen_mode() -> int | None:
     """FullscreenMode из настроек игры: 0 — полный экран, 1 — оконный без рамки, 2 — оконный.

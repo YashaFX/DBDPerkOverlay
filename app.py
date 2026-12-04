@@ -9,14 +9,59 @@ DBD Perk Layer — программа с хоткеем.
 """
 from __future__ import annotations
 
+import os
+import sys
+
+
+def _clean_child_env():
+    """Окружение для запуска нашего exe как отдельной, самостоятельной программы.
+    Без этого новый exe думает, что он «дочерний» процесс старого, берёт файлы из его временной
+    папки _MEI…, а старая версия при выходе эту папку удаляет — отсюда ошибки вроде
+    «cannot import name '_umath_linalg'» после обновления."""
+    mei = (getattr(sys, "_MEIPASS", "") or "").lower()
+    env = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku.startswith("_PYI_") or ku == "_MEIPASS2":
+            continue
+        if mei and mei in v.lower():
+            if ku != "PATH":
+                continue                       # TCL_LIBRARY и т.п. из чужой временной папки
+            v = os.pathsep.join(p for p in v.split(os.pathsep) if mei not in p.lower())
+        env[k] = v
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"   # загрузчик PyInstaller: «ты самостоятельная программа»
+    env[_CLEAN_MARK] = "1"                       # а это — для нас: запустили правильно, перезапуск не нужен
+    return env
+
+
+_CLEAN_MARK = "DBDPL_CLEAN_SPAWN"
+
+
+def _restart_if_inherited_env():
+    """Версии до 1.6.2 запускали скачанное обновление, не сбросив переменные PyInstaller. Тогда эта
+    копия работает из временной папки СТАРОЙ версии, которую та вот-вот удалит. Пока ещё ничего
+    тяжёлого не загружено — перезапускаемся начисто и сразу выходим. Новые версии (1.6.2+) ставят
+    метку _CLEAN_MARK, и тогда перезапуск не нужен."""
+    clean = os.environ.pop(_CLEAN_MARK, None) == "1"
+    if clean or not getattr(sys, "frozen", False) or os.name != "nt" or "--updated" not in sys.argv:
+        return
+    try:
+        import subprocess
+        subprocess.Popen([sys.executable] + sys.argv[1:], env=_clean_child_env(), close_fds=True,
+                         creationflags=0x00000200)          # CREATE_NEW_PROCESS_GROUP
+    except Exception:
+        return                                 # не вышло — пробуем работать как есть
+    os._exit(0)
+
+
+_restart_if_inherited_env()
+
 import copy
 import ctypes
 import json
-import os
 import queue
 import re
 import shutil
-import sys
 import threading
 import time
 import webbrowser
@@ -29,13 +74,15 @@ import numpy as np
 import core
 import gamepaths as gp
 import report
+import matchwatch
+import obs_server
 import sound
 import winutil
 from overlay import Overlay
 from i18n import L, LANGS, set_lang
 
 APP_NAME = "DBD Perk Layer"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 # Куда игроки шлют отзывы: "владелец/репозиторий" на GitHub. Пусто — отчёт просто сохраняется в папку.
 FEEDBACK_REPO = "YashaFX/DBDPerkOverlay"
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -102,9 +149,15 @@ DEFAULTS = {
     "hotkeys_game_only": True,      # хоткеи работают, только когда игра — активное окно
     "toast": True,                  # надпись «перки обновлены» в углу экрана
     "check_updates": True,
-    "obs_output": False,            # сохранять перки картинкой для OBS
+    "window_geometry": "",            # размер и место окна, как оставил пользователь
+    "window_zoomed": False,
+    "obs_output": False,            # слой с перками для OBS (источник «Браузер» и картинка)
+    "obs_port": 47821,              # порт источника «Браузер» (только 127.0.0.1)
+    "auto_hide": True,              # прятать перки, когда матч закончился (по никам в HUD)
+    "auto_hide_sec": 20,            # сколько секунд ников не должно быть видно
 }
 HOTKEY_DEFAULTS = {"hotkey_capture": "f8", "hotkey_layout": "f7", "hotkey_toggle": "f5", "reload_key": "f9"}
+MIN_WIN = (700, 400)                 # самое маленькое окно (при масштабе 100%)
 TAB_DELAY_RANGE = (50, 2000)
 
 AUTHOR = "Who_Yasha"
@@ -364,7 +417,11 @@ def apply_theme(root: tk.Tk):
     root.option_add("*TCombobox*Listbox.foreground", C["bone"])
     root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
     root.option_add("*TCombobox*Listbox.font", F_BODY)
-    st.configure("Vertical.TScrollbar", background=C["panel2"], troughcolor=C["field"], arrowcolor=C["muted"])
+    for sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        st.configure(sb, background=C["panel2"], troughcolor=C["field"], arrowcolor=C["muted"],
+                     bordercolor=C["border"], lightcolor=C["panel2"], darkcolor=C["panel2"], gripcount=0)
+        st.map(sb, background=[("pressed", C["accent_lo"]), ("active", C["accent"])],
+               arrowcolor=[("active", C["bone"])])
 
 
 def _checkbox_images(root, st):
@@ -420,6 +477,99 @@ def card(parent, title=None):
     if title:
         ttk.Label(inner, text=title.upper(), style="Section.TLabel").pack(anchor="w", pady=(0, 6))
     return outer, inner
+
+
+class ScrollPage(ttk.Frame):
+    """Страница вкладки с прокруткой: окно можно сделать меньше содержимого — появятся полосы прокрутки.
+    Содержимое строится в self.body."""
+
+    def __init__(self, master, padding=10):
+        super().__init__(master)
+        self.canvas = tk.Canvas(self, bg=C["bg"], highlightthickness=0, bd=0,
+                                yscrollincrement=16, xscrollincrement=16)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vsb.set, xscrollcommand=self.hsb.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vsb.grid(row=0, column=1, sticky="ns")
+        self.hsb.grid(row=1, column=0, sticky="we")
+        self.vsb.grid_remove()
+        self.hsb.grid_remove()
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.body = ttk.Frame(self.canvas, padding=padding)
+        self._item = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self._req = None
+        self._state = None
+        self._job = None
+        self._acc = 0
+        self.bind("<Configure>", self._later, add="+")
+        self.body.bind("<Configure>", self._later, add="+")
+        self.after(500, self._poll)
+
+    def _later(self, _e=None):
+        if self._job is None:
+            try:
+                self._job = self.after_idle(self.sync)
+            except tk.TclError:
+                pass
+
+    def _poll(self):
+        """Содержимое могло вырасти (например, на «Главной» появилась последняя запись)."""
+        try:
+            if self.winfo_ismapped() and (self.body.winfo_reqwidth(), self.body.winfo_reqheight()) != self._req:
+                self.sync()
+            self.after(500, self._poll)
+        except tk.TclError:
+            pass                                   # страницу пересоздали — опрос больше не нужен
+
+    def sync(self):
+        self._job = None
+        try:
+            rw, rh = self.body.winfo_reqwidth(), self.body.winfo_reqheight()
+            if (rw, rh) != self._req:
+                self._req = (rw, rh)
+                self.canvas.configure(width=rw, height=rh)     # «естественный» размер окна — как без прокрутки
+            W, H = self.winfo_width(), self.winfo_height()
+            if W <= 1 or H <= 1:
+                return
+            sv, sh = self.vsb.winfo_reqwidth(), self.hsb.winfo_reqheight()
+            need_v = rh > H
+            need_h = rw > W - (sv if need_v else 0)
+            if need_h and not need_v:
+                need_v = rh > H - sh
+            cw, ch = W - (sv if need_v else 0), H - (sh if need_h else 0)
+            bw, bh = max(cw, rw), max(ch, rh)
+            state = (need_v, need_h, bw, bh)
+            if state == self._state:
+                return
+            self._state = state
+            (self.vsb.grid if need_v else self.vsb.grid_remove)()
+            (self.hsb.grid if need_h else self.hsb.grid_remove)()
+            self.canvas.itemconfigure(self._item, width=bw, height=bh)
+            self.canvas.configure(scrollregion=(0, 0, bw, bh))
+            if not need_v:
+                self.canvas.yview_moveto(0)
+            if not need_h:
+                self.canvas.xview_moveto(0)
+        except tk.TclError:
+            pass
+
+    def wheel(self, delta, horizontal=False):
+        self._acc += delta
+        if abs(self._acc) < 40:                    # тачпады шлют мелкие шаги — копим
+            return
+        steps = max(1, abs(self._acc) // 120) * (1 if self._acc > 0 else -1)
+        self._acc = 0
+        first, last = (self.canvas.xview if horizontal else self.canvas.yview)()
+        if first <= 0 and last >= 1:
+            return
+        (self.canvas.xview_scroll if horizontal else self.canvas.yview_scroll)(-3 * steps, "units")
+
+
+def _parse_geometry(g):
+    m = re.fullmatch(r"\s*(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s*", str(g or ""))
+    return tuple(int(v) for v in m.groups()) if m else None
 
 
 class Tooltip:
@@ -659,7 +809,14 @@ class App:
         self.root = root
         self.cfg = self.load_config()
         set_lang(self.cfg.get("lang", "ru"))
-        self.busy = threading.Lock()
+        self.busy = threading.Lock()          # запись перков и прочие долгие действия
+        self.vis_lock = threading.Lock()      # вкл/выкл и смена вида — работают даже во время записи
+        self._out_lock = threading.RLock()    # запись в ReShade/окно — по одному потоку за раз
+        self._attempt_no = 0                  # растёт с каждым итогом записи (report_result)
+        self._judged_same = False             # последняя запись — тот же матч, что и предыдущая
+        self._last_diag = {}
+        self._names_warned = False            # про скрытые ники говорим плашкой один раз за запуск
+        self.watch = None                     # автоскрытие после матча (matchwatch.MatchWatch)
         self.analysis = None          # (geometry, survivors, mapping, hud_bgr)
         self.preview_src = ""
         self.fx_rev = 0
@@ -667,6 +824,7 @@ class App:
         self._hotkey_map = {}
         self._kb_hook = None
         self._kb_down = set()
+        self._kb_seen = {}                    # когда клавиша последний раз приходила «вниз» (автоповтор)
         self._synthetic_until = 0.0           # до какого времени игнорировать свои же нажатия
         self._synthetic_keys = set()
         self._reload_pending = False
@@ -688,13 +846,25 @@ class App:
         self._keep_until = 0.0         # до какого времени повторное нажатие = «обновить принудительно»
         self._last_why = {}
         root.title(APP_NAME)
-        root.resizable(False, False)
+        root.resizable(True, True)
+        root.rowconfigure(0, weight=1)
+        root.columnconfigure(0, weight=1)
         apply_theme(root)
         self.load_images()
         self.outer = None
         self.overlay = None
         self.toast = None
+        self.pages = []
+        self._was_zoomed = False
+        self.obs = obs_server.ObsServer()     # источник «Браузер» для OBS
+        if self.cfg.get("obs_output"):
+            self.obs.start(self.cfg.get("obs_port", obs_server.DEFAULT_PORT))
         self.build_ui()
+        self._apply_initial_geometry()
+        root.bind_all("<MouseWheel>", self._on_wheel, add="+")
+        root.bind_all("<Shift-MouseWheel>", lambda e: self._on_wheel(e, True), add="+")
+        for cls in ("TCombobox", "TSpinbox"):
+            root.bind_class(cls, "<MouseWheel>", lambda e: None)   # колесо листает страницу, а не меняет значение
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Unmap>", self.on_unmap)
         root.bind_all("<KeyPress>", self._on_keypress, add="+")
@@ -707,6 +877,7 @@ class App:
         self.start_tray()
         winutil.listen_show_requests(lambda: self.ui(self.show_window))
         threading.Thread(target=self._reload_watcher, name="reshade-reload", daemon=True).start()
+        threading.Thread(target=self._match_watch_loop, name="match-watch", daemon=True).start()
         self.overlay = Overlay(visible_check=self.overlay_allowed)
         self.toast = Overlay(class_name="DBDPerkLayerToast", always_hide_capture=True,
                              visible_check=self.overlay_allowed)
@@ -715,7 +886,9 @@ class App:
             self.overlay.set_hide_from_capture(self.cfg["overlay_hide_capture"])
             self.overlay.set_opacity(self.cfg["overlay_opacity"] / 100)
         self.init_game_dir()
+        threading.Thread(target=self._startup_clear, daemon=True).start()
         self.load_demo()
+        self._remove_stale_old_exe()
         if updated_from:
             self._cleanup_after_update(updated_from)
         elif self.cfg.get("check_updates", True):
@@ -966,12 +1139,19 @@ class App:
                 self.root.after_cancel(self._capture_timeout)
                 self._capture_timeout = None
             self.apply_hotkeys()
+        self._was_wide = False                 # окно было не уже содержимого — после пересборки можно подрасти
         if self.outer is not None:
+            try:
+                self._was_wide = self.root.winfo_width() >= self.root.winfo_reqwidth() - 4
+            except tk.TclError:
+                pass
             self.outer.destroy()
         c = self.cfg
         self.hotkey_widgets = {}
         outer = ttk.Frame(self.root, padding=(14, 10, 14, 6))
-        outer.grid(sticky="nsew")
+        outer.grid(row=0, column=0, sticky="nsew")
+        outer.rowconfigure(1, weight=1)
+        outer.columnconfigure(0, weight=1)
         self.outer = outer
 
         # --- шапка
@@ -1010,12 +1190,12 @@ class App:
         self.var_lang = tk.StringVar(value=c["lang"])
         nb = ttk.Notebook(outer)
         nb.grid(row=1, column=0, sticky="nsew")
-        home, look, game, sett, logf = (ttk.Frame(nb, padding=10) for _ in range(5))
-        nb.add(home, text=L("ГЛАВНАЯ", "HOME"))
-        nb.add(look, text=L("ВНЕШНИЙ ВИД", "LAYOUT"))
-        nb.add(game, text=L("ИГРА", "GAME"))
-        nb.add(sett, text=L("НАСТРОЙКИ", "SETTINGS"))
-        nb.add(logf, text=L("ЖУРНАЛ", "LOG"))
+        self.pages = [ScrollPage(nb) for _ in range(4)]
+        home, look, game, sett = (p.body for p in self.pages)
+        logf = ttk.Frame(nb, padding=10)
+        for page, text in zip(self.pages + [logf], (L("ГЛАВНАЯ", "HOME"), L("ВНЕШНИЙ ВИД", "LAYOUT"), L("ИГРА", "GAME"),
+                                                    L("НАСТРОЙКИ", "SETTINGS"), L("ЖУРНАЛ", "LOG"))):
+            nb.add(page, text=text)
         self.nb = nb
         nb.bind("<<NotebookTabChanged>>", lambda e: (self.cancel_key_capture(), self.refresh_home()))
 
@@ -1025,7 +1205,7 @@ class App:
         self._build_settings(sett)
 
         lw = tk.Frame(logf, bg=C["border"], padx=1, pady=1); lw.pack(fill="both", expand=True)
-        self.txt = tk.Text(lw, height=33, width=118, font=("Consolas", 9), bg=C["field"], fg=C["text"],
+        self.txt = tk.Text(lw, height=20, width=96, font=("Consolas", 9), bg=C["field"], fg=C["text"],
                            insertbackground=C["bone"], relief="flat", bd=6, selectbackground=C["accent"])
         sb = ttk.Scrollbar(lw, command=self.txt.yview)
         self.txt.configure(yscrollcommand=sb.set)
@@ -1099,9 +1279,9 @@ class App:
         o.pack(side="left", fill="both")
         self.home_vis = tk.Label(f, text="", bg=C["panel"], fg=C["ok"], font=F_BOLD, anchor="w")
         self.home_vis.pack(anchor="w", pady=(0, 4))
-        self.btn_vis = ttk.Button(f, command=lambda: self.run_bg(self.toggle_visibility), width=20)
+        self.btn_vis = ttk.Button(f, command=lambda: self.run_quick(self.toggle_visibility), width=20)
         self.btn_vis.pack(anchor="w", ipady=3)
-        self.btn_layout = ttk.Button(f, command=lambda: self.run_bg(self.toggle_layout), width=20)
+        self.btn_layout = ttk.Button(f, command=lambda: self.run_quick(self.toggle_layout), width=20)
         self.btn_layout.pack(anchor="w", pady=(6, 0))
         self.home_keys = ttk.Label(f, style="Muted.TLabel", justify="left")
         self.home_keys.pack(anchor="w", pady=(6, 0))
@@ -1124,6 +1304,7 @@ class App:
         tab = self.nb.index("current")
         self.build_ui()
         self.nb.select(tab)
+        self._grow_to_fit()
 
     def home_issues(self):
         """[(уровень bad/warn, текст, [(кнопка, действие)])] — что мешает работе."""
@@ -1415,31 +1596,63 @@ class App:
 
     def _build_obs_card(self, game):
         c = self.cfg
-        o, f = card(game, L("Картинка для OBS", "Picture for OBS"))
+        o, f = card(game, L("Перки для OBS", "Perks for OBS"))
         o.pack(fill="x", pady=(8, 0) if c["output"] == "overlay" else 0)
-        self.check(f, L("Сохранять перки картинкой для OBS (чтобы их видели зрители)",
-                        "Save the perks as a picture for OBS (so viewers see them)"), "obs_output",
-                   L("После каждой записи программа сохраняет прозрачную картинку с перками размером с экран. "
-                     "Добавьте её в OBS как источник «Изображение» поверх захвата игры — зрители увидят перки, даже если "
-                     "окно с перками скрыто от стрима или OBS снимает игру через «Захват игры». OBS сам подхватывает "
-                     "новую картинку через секунду.",
-                     "After each capture the app saves a transparent screen-sized picture with the perks. Add it to OBS "
-                     "as an “Image” source above the game capture — viewers see the perks even if the perk window is "
-                     "hidden from the stream or OBS uses “Game Capture”. OBS picks up the new picture within a second.")
+        self.var_obs_flag = self.check(f, L("Показывать перки зрителям через OBS", "Show the perks to viewers via OBS"), "obs_output",
+                   L("Отдельный слой с перками для OBS — поверх захвата игры. Зрители видят перки, даже если окно "
+                     "с перками скрыто от стрима или OBS снимает игру через «Захват игры». Слой сам реагирует на "
+                     "запись перков, хоткей вкл/выкл и смену вида.",
+                     "A separate perk layer for OBS, above the game capture. Viewers see the perks even if the perk "
+                     "window is hidden from the stream or OBS uses “Game Capture”. The layer follows captures, "
+                     "the on/off hotkey and layout switches by itself.")
                    + (" " + L("В режиме ReShade перки и так видны на стриме — включайте, только если нужен отдельный слой.",
                               "In ReShade mode the perks are already on stream — enable only if you want a separate layer.")
                       if c["output"] == "reshade" else ""),
                    after=self._obs_toggled)
-        r = ttk.Frame(f, style="Panel.TFrame"); r.pack(fill="x", pady=(4, 0))
+        ttk.Label(f, text=L("Источник «Браузер» — удобнее всего:", "“Browser” source — the easiest way:"),
+                  style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
+        r = ttk.Frame(f, style="Panel.TFrame"); r.pack(fill="x", pady=(2, 0))
+        self.var_obs_url = tk.StringVar(value=self._obs_url())
+        e = ttk.Entry(r, width=40, textvariable=self.var_obs_url)
+        e.state(["readonly"])
+        e.pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text=L("Копировать адрес", "Copy address"), command=self._copy_obs_url).pack(side="left", padx=(6, 0))
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=760, text=L(
+            "В OBS: Источники → + → Браузер → вставьте адрес; ширина и высота — как у сцены (например 1920×1080). "
+            "Перки появляются, прячутся и меняют вид сразу, вместе с хоткеями.",
+            "In OBS: Sources → + → Browser → paste the address; width and height = your canvas (e.g. 1920×1080). "
+            "The perks appear, hide and change layout instantly, together with the hotkeys.")).pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, text=L("Или картинкой (источник «Изображение», обновляется примерно через секунду):",
+                            "Or as a picture (“Image” source, updates within about a second):"),
+                  style="Panel.TLabel").pack(anchor="w", pady=(8, 0))
+        r = ttk.Frame(f, style="Panel.TFrame"); r.pack(fill="x", pady=(2, 0))
         e = ttk.Entry(r, width=70)
         e.insert(0, OBS_PATH)
         e.state(["readonly"])
         e.pack(side="left", fill="x", expand=True)
         ttk.Button(r, text=L("Копировать путь", "Copy path"), command=self._copy_obs_path).pack(side="left", padx=(6, 0))
         ttk.Button(r, text=L("Открыть папку", "Open folder"), command=self._open_obs_folder).pack(side="left", padx=(6, 0))
-        ttk.Label(f, style="Muted.TLabel", justify="left", text=L(
-            "В OBS: Источники → + → Изображение → «Обзор» → этот файл. Растяните источник на весь экран.",
-            "In OBS: Sources → + → Image → “Browse” → this file. Stretch the source to the full screen.")).pack(anchor="w", pady=(4, 0))
+
+    def _obs_url(self):
+        return self.obs.url or f"http://127.0.0.1:{self.cfg.get('obs_port', obs_server.DEFAULT_PORT)}/"
+
+    def _start_obs_server(self):
+        url = self.obs.start(self.cfg.get("obs_port", obs_server.DEFAULT_PORT))
+        if not url:
+            self.log(L("Не удалось запустить источник для OBS: все порты заняты.",
+                       "Could not start the OBS source: all ports are busy."))
+        try:
+            self.var_obs_url.set(self._obs_url())
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _copy_obs_url(self):
+        if not self.cfg.get("obs_output"):
+            self.var_obs_flag.set(True)          # скопировали адрес — значит, слой для OBS нужен (галочка сама всё включит)
+        url = self._obs_url()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.status(L("Адрес скопирован: ", "Address copied: ") + url)
 
     def _copy_obs_path(self):
         self.root.clipboard_clear()
@@ -1457,11 +1670,12 @@ class App:
 
     def _obs_toggled(self):
         if self.cfg["obs_output"]:
+            self._start_obs_server()
             layer = self.current_layer() if (self.analysis and self.preview_src != "demo"
                                              and self.cfg.get("layer_visible", True)) else None
-            self.run_bg(lambda: self.write_obs(layer))
+            threading.Thread(target=lambda: self.write_obs(layer), daemon=True).start()
         else:
-            self.run_bg(lambda: self.write_obs(None))
+            threading.Thread(target=lambda: self.write_obs(None), daemon=True).start()
 
     def write_obs(self, layer_bgra):
         """Прозрачная картинка с перками для OBS (источник «Изображение» сам перечитывает файл при изменении)."""
@@ -1474,6 +1688,8 @@ class App:
             tmp = OBS_PATH + ".tmp.png"
             ok, buf = cv2.imencode(".png", layer_bgra, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             if ok:
+                empty = not bool((layer_bgra[:, :, 3] > 8).any())
+                self.obs.set_png(None if empty else buf.tobytes())     # источник «Браузер» — сразу
                 buf.tofile(tmp)
                 os.replace(tmp, OBS_PATH)
         except Exception as e:
@@ -1534,7 +1750,8 @@ class App:
             self.overlay.start()
             self.overlay.set_hide_from_capture(self.cfg["overlay_hide_capture"])
             self.overlay.set_opacity(self.cfg["overlay_opacity"] / 100)
-            self.run_bg(self._clear_reshade_layer)           # чтобы перки не задвоились, если ReShade остался включён
+            # перки из ReShade убираем всегда (не через run_bg — тот молча пропускает, если занят)
+            threading.Thread(target=self._clear_reshade_layer, kwargs={"only_if_dirty": True}, daemon=True).start()
             self.log(L("Режим: окно поверх игры.", "Mode: overlay window."))
         else:
             self.overlay.clear()
@@ -1542,12 +1759,52 @@ class App:
             self.log(L("Режим: ReShade.", "Mode: ReShade."))
         self.build_ui()
         self.nb.select(tab)
+        self._grow_to_fit()
         if self.analysis and self.preview_src != "demo":
             self.run_bg(self.push_to_game)
 
-    def _clear_reshade_layer(self):
-        if self.game_ready():
-            self.publish_reshade(np.zeros((8, 8, 4), np.uint8), quiet=True)
+    def _clear_all_outputs(self):
+        """Скрыть перки везде, где они могут висеть, — независимо от текущего режима."""
+        with self._out_lock:
+            self._clear_all_outputs_locked()
+
+    def _clear_all_outputs_locked(self):
+        if self.overlay:
+            self.overlay.clear()
+        self._clear_reshade_layer(only_if_dirty=self.cfg["output"] != "reshade")
+        if self.cfg.get("obs_output"):
+            self.write_obs(None)
+
+    def _reshade_png_has_content(self):
+        try:
+            _sd, td = gp.reshade_dirs(self.cfg["game_dir"])
+            png = os.path.join(td, PNG_NAME)
+            if not os.path.exists(png):
+                return False
+            img = cv2.imdecode(np.fromfile(png, np.uint8), cv2.IMREAD_UNCHANGED)
+            return img is not None and img.ndim == 3 and img.shape[2] == 4 and bool((img[:, :, 3] > 8).any())
+        except Exception:
+            return False
+
+    def _clear_reshade_layer(self, only_if_dirty=False):
+        """Пустая текстура в ReShade + перезагрузка эффекта (сразу или, если игра не активна, когда в неё вернутся).
+        only_if_dirty — трогаем, только если в картинке что-то нарисовано (режим окна, запуск программы)."""
+        if not self.game_ready():
+            return
+        if only_if_dirty and not self._reshade_png_has_content():
+            return
+        h, w = self._last_alpha.shape if self._last_alpha is not None else (8, 8)
+        self.publish_reshade(np.zeros((h, w, 4), np.uint8), quiet=True)
+        if self.cfg["output"] != "reshade":
+            self.log(L("Перки из ReShade убраны.", "Perks removed from ReShade."))
+
+    def _startup_clear(self):
+        """Перки прошлого сеанса в ReShade: в режиме окна или при выключенных перках им там не место."""
+        try:
+            if self.cfg["output"] != "reshade" or not self.cfg.get("layer_visible", True):
+                self._clear_reshade_layer(only_if_dirty=True)
+        except Exception:
+            pass
 
     # ======================= НАСТРОЙКИ
     def _build_settings(self, sett):
@@ -1683,6 +1940,18 @@ class App:
                      "Untick to show them too."),
                    after=lambda: self.schedule_preview(push=self.analysis is not None and self.preview_src != "demo"),
                    pady=(6, 0))
+        self.check(f, L("Прятать перки, когда матч закончился", "Hide the perks when the match is over"), "auto_hide",
+                   L("Программа раз в пару секунд читает ники тиммейтов внизу слева. Пока хоть один ник на месте — "
+                     "матч идёт (смерть, крюк и наблюдение не мешают; если игрока заменил бот, его новое имя "
+                     "запоминается). Ников нет 20 секунд — экран итогов или лобби: перки прячутся. Если ники быстро "
+                     "вернулись (например, долго было открыто меню) — перки возвращаются сами. Игре ничего не нажимается. "
+                     "Не работает, если в игре включено скрытие ников.",
+                     "Every couple of seconds the app reads the teammates' nicknames at the bottom left. While at least "
+                     "one is there, the match is on (death, hooks and spectating don't matter; if a bot replaces a "
+                     "player, its new name is remembered). No nicknames for 20 seconds means the scoreboard or lobby: "
+                     "the perks hide. If the nicknames come back soon (e.g. a menu was open for long), the perks come "
+                     "back by themselves. Nothing is pressed in the game. Doesn't work if name hiding is on in the game."),
+                   after=lambda: None if self.cfg["auto_hide"] else setattr(self, "watch", None), pady=(6, 0))
         self.check(f, L("Сохранять отладочные скриншоты (для отчёта)", "Keep debug screenshots (for reports)"), "save_debug",
                    L("Программа хранит последние два снимка (игра и меню TAB). Они попадают в «Отчёт для автора» и "
                      "помогают понять, почему перки встали не туда.",
@@ -1758,6 +2027,7 @@ class App:
         tab = self.nb.index("current") if hasattr(self, "nb") else 0
         self.build_ui()
         self.nb.select(tab)
+        self._grow_to_fit()
         self.update_tray_menu()
         for cb in list(getattr(self, "_lang_listeners", [])):
             try:
@@ -2024,9 +2294,9 @@ class App:
         M = pystray.MenuItem
         return pystray.Menu(
             M(L("Открыть", "Open"), lambda *_: self.ui(self.show_window), default=True),
-            M(L("Сменить вид", "Switch layout"), lambda *_: self.run_bg(self.toggle_layout)),
+            M(L("Сменить вид", "Switch layout"), lambda *_: self.run_quick(self.toggle_layout)),
             M(lambda *_: L("Выключить перки", "Turn perks off") if self.cfg["layer_visible"] else L("Включить перки", "Turn perks on"),
-              lambda *_: self.run_bg(self.toggle_visibility)),
+              lambda *_: self.run_quick(self.toggle_visibility)),
             pystray.Menu.SEPARATOR,
             M(L(f"Автор: {AUTHOR} (Twitch)", f"Author: {AUTHOR} (Twitch)"), lambda *_: webbrowser.open(AUTHOR_URL)),
             M(L("Выход", "Quit"), lambda *_: self.ui(self.quit)),
@@ -2056,6 +2326,8 @@ class App:
         if not self.tray:
             self.root.iconify()
             return
+        self._remember_geometry()
+        self._was_zoomed = self.cfg.get("window_zoomed", False)
         self.root.withdraw()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
@@ -2067,9 +2339,101 @@ class App:
 
     def show_window(self):
         self.root.deiconify()
-        self.root.state("normal")
+        self.root.state("zoomed" if self._was_zoomed else "normal")
         self.root.lift()
         self.root.focus_force()
+
+    # ------------------------------------------------------------ размер окна
+    def _scale(self):
+        try:
+            return max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        except tk.TclError:
+            return 1.0
+
+    def _screen_limits(self):
+        """(рабочая область основного монитора, все мониторы) — в пикселях."""
+        r = self.root
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        wa = winutil.work_area() or (0, 0, sw, sh - 40)
+        vs = winutil.virtual_screen() or (0, 0, sw, sh)
+        return wa, vs
+
+    def _sync_pages(self):
+        for p in self.pages:
+            p.sync()
+        self.root.update_idletasks()
+
+    def _apply_initial_geometry(self):
+        """Окно не больше экрана; дальше пользователь меняет размер сам, и мы его запоминаем."""
+        r = self.root
+        r.update_idletasks()
+        self._sync_pages()
+        s = self._scale()
+        (wx, wy, ww, wh), (vx, vy, vw, vh) = self._screen_limits()
+        title = int(40 * s)                                   # заголовок и рамка окна
+        max_w, max_h = max(320, ww - int(16 * s)), max(240, wh - title - int(8 * s))
+        min_w, min_h = min(int(MIN_WIN[0] * s), max_w), min(int(MIN_WIN[1] * s), max_h)
+        r.minsize(min_w, min_h)
+        nat_w, nat_h = r.winfo_reqwidth(), r.winfo_reqheight()
+        saved = _parse_geometry(self.cfg.get("window_geometry"))
+        if saved:
+            w, h, x, y = saved
+            w, h = min(max(w, min_w), vw), min(max(h, min_h), vh)
+            if vx - w + 120 <= x <= vx + vw - 120 and vy - 10 <= y <= vy + vh - 80:
+                r.geometry(f"{w}x{h}+{x}+{y}")
+                if self.cfg.get("window_zoomed"):
+                    r.after(50, lambda: r.state("zoomed"))
+                return
+        w, h = min(nat_w, max_w), min(nat_h, max_h)
+        x = wx + max(0, (ww - w) // 2)
+        y = wy + max(0, (wh - title - h) // 2)
+        r.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _grow_to_fit(self):
+        """После смены языка/режима содержимое могло стать шире — подрастаем, если влезает на экран."""
+        r = self.root
+        try:
+            if r.state() != "normal" or not getattr(self, "_was_wide", False):
+                return                         # пользователь сам сделал окно узким — не трогаем
+            self._sync_pages()
+            g = _parse_geometry(r.geometry())
+            if not g:
+                return
+            w, h, x, y = g
+            (wx, wy, ww, wh), _vs = self._screen_limits()
+            s = self._scale()
+            max_w = max(320, ww - int(16 * s))
+            nw = max(w, min(r.winfo_reqwidth(), max_w))
+            if nw != w:
+                x = max(wx, min(x, wx + ww - nw))
+                r.geometry(f"{nw}x{h}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    def _remember_geometry(self):
+        try:
+            st = self.root.state()
+            if st == "zoomed":
+                self.cfg["window_zoomed"] = True
+            elif st == "normal":
+                self.cfg["window_zoomed"] = False
+                self.cfg["window_geometry"] = self.root.geometry()
+        except tk.TclError:
+            pass
+
+    def _on_wheel(self, e, horizontal=False):
+        w = e.widget
+        if isinstance(w, str):
+            try:
+                w = self.root.nametowidget(w)
+            except Exception:
+                return
+        if isinstance(w, tk.Text):
+            return                                   # журнал крутится сам
+        while w is not None and not isinstance(w, ScrollPage):
+            w = getattr(w, "master", None)
+        if w is not None:
+            w.wheel(e.delta, horizontal or bool(e.state & 0x1))
 
     def on_unmap(self, event):
         if event.widget is self.root and self.root.state() == "iconic" and self.cfg["tray_minimize"] and self.tray:
@@ -2082,6 +2446,7 @@ class App:
             self.quit()
 
     def quit(self):
+        self._remember_geometry()
         self.save_config_quiet()
         for ov in (self.overlay, self.toast):
             try:
@@ -2249,12 +2614,19 @@ class App:
         try:
             import keyboard
             name = self.event_key_name(ev)
+            now = time.monotonic()
             if ev.event_type == "up":
                 self._kb_down.discard(name)
+                self._kb_seen.pop(name, None)
                 return
-            if name in self._kb_down or self._capturing_key:     # автоповтор при удержании / идёт назначение
+            if self._capturing_key:                              # идёт назначение клавиши
                 return
+            if name in self._kb_down and now - self._kb_seen.get(name, 0.0) < 1.2:
+                self._kb_seen[name] = now                        # автоповтор при удержании
+                return
+            # если «отпускание» когда-то потерялось, клавиша не залипает навсегда: через 1,2 с — новое нажатие
             self._kb_down.add(name)
+            self._kb_seen[name] = now
             if self._synthetic_until > time.monotonic() and name in self._synthetic_keys:
                 return                                           # это мы сами нажали (TAB / перезагрузка ReShade)
             if (self.cfg["trigger"] == "passive" and name == self.cfg.get("tab_key", "tab")
@@ -2269,7 +2641,14 @@ class App:
                 # в окне самой программы можно переключать вид и вкл/выкл (удобно настраивать), но не снимать
                 if not (fn != self.capture and winutil.own_active()):
                     return
-            self.run_bg(fn)
+            if fn == self.capture:
+                if self.busy.locked():
+                    self.log(L("Хоткей записи нажат, пока предыдущая запись ещё идёт — пропускаю.",
+                               "Capture hotkey pressed while the previous capture is still running — skipped."))
+                    return
+                self.run_bg(fn)
+            else:
+                self.run_quick(fn)
         except Exception:
             pass
 
@@ -2302,6 +2681,20 @@ class App:
                 self.busy.release()
         threading.Thread(target=wrapper, daemon=True).start()
 
+    def run_quick(self, fn):
+        """Вкл/выкл перков и смена вида: не зависят от идущей записи, нажатия не теряются, а выполняются по очереди."""
+        def wrapper():
+            if not self.vis_lock.acquire(timeout=5):
+                return
+            try:
+                fn()
+            except Exception as e:
+                import traceback
+                self.log(L("ОШИБКА: ", "ERROR: ") + "".join(traceback.format_exception_only(type(e), e)).strip())
+            finally:
+                self.vis_lock.release()
+        threading.Thread(target=wrapper, daemon=True).start()
+
     # ------------------------------------------------------------ основное
     def beep(self, kind):
         sound.play(kind, self.cfg["sound_volume"], self.cfg["sound"])
@@ -2320,15 +2713,22 @@ class App:
         self.wait_modifiers_released()
         if self.overlay:
             self.overlay.begin_own_capture()
+        n0 = self._attempt_no
         try:
             self._capture(force)
         finally:
             if self.overlay:
                 self.overlay.end_own_capture()
-            # запись не удалась или оставили прежние перки — всё равно показываем то, что было
-            if was_hidden and self.analysis and self.preview_src != "demo" and (
-                    not self.last_attempt or self.last_attempt["kind"] in ("error", "info")):
-                self.publish(self.current_layer())
+            if was_hidden:
+                kind = self.last_attempt["kind"] if self.last_attempt and self._attempt_no != n0 else "error"
+                if kind == "info" and self.analysis and self.preview_src != "demo":
+                    self.publish(self.current_layer())     # тот же матч — прежние перки и есть нужные
+                elif kind == "error":
+                    # не записалось — не показываем перки прошлого матча, остаёмся скрытыми (плашка скажет почему)
+                    self.cfg["layer_visible"] = False
+                    self.save_config_quiet()
+                    self.ui(self.update_vis_button)
+                    self.update_tray_menu()
 
     def _delay(self):
         return self._clamp_delay(self.cfg.get("tab_delay_ms", 250)) / 1000
@@ -2413,6 +2813,7 @@ class App:
     def report_result(self, kind, title, hint="", quiet=False):
         """Итог попытки записи: звук, плашка в углу экрана, журнал и строка на «Главной»."""
         self.last_attempt = {"time": time.strftime("%H:%M:%S"), "kind": kind, "title": title, "hint": hint}
+        self._attempt_no += 1
         self.log(title + (" — " + hint if hint else ""))
         self.ui(self.refresh_home)
         if quiet:
@@ -2425,7 +2826,12 @@ class App:
         if verdict is None:
             return
         kind, title, hint = verdict
-        if kind in ("ok", "warn") and not self.cfg.get("layer_visible", True):
+        if kind in ("ok", "warn"):
+            self._start_match_watch()
+            kind, title, hint = self._names_hidden_note(kind, title, hint)
+        # пассивный режим: TAB открывают постоянно; если перки скрыли в этом же матче — не включаем их обратно сами
+        if (kind in ("ok", "warn") and not self.cfg.get("layer_visible", True)
+                and not (passive and self._judged_same)):
             self.cfg["layer_visible"] = True
             self.save_config_quiet()
             self.ui(self.update_vis_button)
@@ -2464,6 +2870,7 @@ class App:
         sig = core.tab_signature(sv)
         old = self.last_good
         same = (old is not None and time.time() - old["time"] < 3600 and core.same_match(old["sig"], sig))
+        self._judged_same = bool(same)
         quality = (diag.get("quality", 0), diag.get("confidence", 0.0))
         if same and not force and quality[0] < old["quality"][0]:
             self._keep_until = time.monotonic() + 8
@@ -2480,6 +2887,91 @@ class App:
                       f"Not sure about: {self._weak_text(weak, sv, mp)}. Better capture while the portraits are visible — "
                       "e.g. at the start of a match."))
         return ("ok", L("Перки записаны", "Perks captured") + (L(" (принудительно)", " (forced)") if force else ""), "")
+
+    def _names_hidden_note(self, kind, title, hint):
+        """На HUD не прочитан ни один ник — скорее всего, в игре включено скрытие ников."""
+        if self._last_diag.get("hud_names_seen", 1) != 0:
+            return kind, title, hint
+        text = L("Ники на экране не найдены. Если в настройках игры включено скрытие ников — выключите его: "
+                 "без ников одинаковых персонажей программа может перепутать, а перки не спрячутся сами после матча.",
+                 "No nicknames found on screen. If name hiding is on in the game settings, turn it off: without "
+                 "nicknames the app may mix up identical characters, and the perks won't hide by themselves after the match.")
+        self.log(text)
+        if self._names_warned:
+            return kind, title, hint
+        self._names_warned = True
+        return "warn", L("Перки записаны, но ники не видны", "Perks captured, but nicknames aren't visible"), text
+
+    # ------------------------------------------------------------ автоскрытие после матча
+    def _start_match_watch(self):
+        self.watch = None
+        if not self.cfg.get("auto_hide", True) or not self.analysis:
+            return
+        if self._last_diag.get("hud_names_seen", 1) == 0:
+            return                       # ники скрыты в игре — без них конец матча не определить, не гадаем
+        try:
+            import ocr
+            if not ocr.available():
+                return
+            g, sv, mp, _hud = self.analysis
+            w = matchwatch.MatchWatch(sv, mp, g, self.cfg.get("auto_hide_sec", 20))
+            self.watch = w if w.active else None
+        except Exception as e:
+            self.log(L("Автоскрытие не запущено: ", "Auto-hide not started: ") + str(e))
+
+    def _match_watch_loop(self):
+        while True:
+            time.sleep(2.5)
+            w = self.watch
+            try:
+                if (w is None or not self.cfg.get("auto_hide", True) or self.preview_src != "capture"
+                        or self.busy.locked()):
+                    continue
+                if not winutil.game_active():
+                    w.absent_since = None              # свернули игру — отсчёт заново, когда вернутся
+                    continue
+                visible = self.cfg.get("layer_visible", True)
+                if not visible and w.hidden_at is None:
+                    continue                           # скрыто вручную — ничего не читаем
+                if self.overlay:
+                    self.overlay.begin_own_capture()
+                try:
+                    img = grab(self.cfg["monitor"])
+                finally:
+                    if self.overlay:
+                        self.overlay.end_own_capture()
+                img = core.normalize_capture(img, self.cfg["resolution"])
+                if img.shape[1] != w.g.width or img.shape[0] != w.g.height:
+                    continue                           # сменили разрешение — ждём новой записи
+                if self.cfg["output"] == "reshade":
+                    img = self._remove_old_layer(img)  # наш же слой в кадре не должен мешать читать ники
+                act = w.tick(img, visible)
+                if act == "hide":
+                    self.run_quick(self._auto_hide)
+                elif act == "show":
+                    self.run_quick(self._auto_show)
+            except Exception as e:
+                print("match-watch:", e)
+
+    def _auto_hide(self):
+        if not self.cfg.get("layer_visible", True):
+            return
+        self.set_visibility(False, quiet=True)
+        self.beep("off")
+        key = pretty_key(self.cfg["hotkey_toggle"]) if self.cfg.get("hotkey_toggle") else ""
+        self.log(L("Ников тиммейтов на экране нет — матч закончился, перки скрыты.",
+                   "Teammates' nicknames are gone — the match is over, perks hidden."))
+        self.show_toast("info", L("Матч закончился — перки скрыты", "Match over — perks hidden"),
+                        L(f"{key} — показать снова.", f"Press {key} to show them again.") if key else "", duration=3.0)
+
+    def _auto_show(self):
+        if self.cfg.get("layer_visible", True):
+            return
+        self.set_visibility(True, quiet=True)
+        self.beep("on")
+        self.log(L("Ники снова на экране — это тот же матч, перки показаны обратно.",
+                   "Nicknames are back — same match, perks shown again."))
+        self.show_toast("ok", L("Перки снова показаны", "Perks are shown again"), "", duration=2.5)
 
     def _weak_text(self, weak, sv, mp):
         import ocr
@@ -2524,6 +3016,7 @@ class App:
             hud = self._remove_old_layer(hud)
         lg = (lambda *a: None) if quiet else self.log
         diag = {}
+        self._last_diag = diag
         if c["auto_scale"]:
             g, sv, mp = core.analyze(hud, tab, log=lg, auto=True, hint=c.get("scale_hint"), diag=diag)
         else:
@@ -2601,6 +3094,10 @@ class App:
             self.publish(self.current_layer())
 
     def publish(self, layer_bgra: np.ndarray):
+        with self._out_lock:
+            self._publish(layer_bgra)
+
+    def _publish(self, layer_bgra: np.ndarray):
         if not self.cfg.get("layer_visible", True):
             return                       # оверлей выключен — новый слой покажем при включении
         if self.cfg["output"] == "overlay":
@@ -2634,16 +3131,13 @@ class App:
             if layer is not None:
                 self.publish(layer)
         else:
-            if self.cfg["output"] == "overlay":
-                self.overlay.clear()
-            elif self.game_ready():
-                self.publish_reshade(np.zeros((8, 8, 4), np.uint8), quiet=True)
-            if self.cfg.get("obs_output"):
-                self.write_obs(None)
+            self._clear_all_outputs()
         if not quiet:
             self.log(L("Перки включены.", "Perks on.") if visible else L("Перки выключены.", "Perks off."))
 
     def toggle_visibility(self):
+        if self.watch:
+            self.watch.manual_change()
         on = not self.cfg.get("layer_visible", True)
         self.set_visibility(on)
         self.beep("on" if on else "off")
@@ -2666,6 +3160,10 @@ class App:
         self.log(L("Перки показаны поверх игры.", "Perks shown over the game."))
 
     def publish_reshade(self, layer_bgra: np.ndarray, quiet=False):
+        with self._out_lock:
+            self._publish_reshade(layer_bgra, quiet)
+
+    def _publish_reshade(self, layer_bgra: np.ndarray, quiet=False):
         if not self.game_ready():
             self.log(L("Папка игры с ReShade не указана — слой не записан (только превью).",
                        "Game folder with ReShade not set — layer not written (preview only)."))
@@ -2706,7 +3204,7 @@ class App:
         while True:
             time.sleep(0.3)
             try:
-                if self._reload_pending and self.cfg["output"] == "reshade" and winutil.game_active():
+                if self._reload_pending and winutil.game_active():
                     time.sleep(0.4)                   # даём игре принять фокус
                     if winutil.game_active() and self.cfg["reload_key"]:
                         self._reload_pending = False
@@ -2809,8 +3307,34 @@ class App:
             except Exception:
                 os.rename(old, exe)             # не вышло — возвращаем как было
                 raise
-            import subprocess
-            subprocess.Popen([exe, "--updated", old], cwd=os.path.dirname(exe), close_fds=True)
+            self.status(L("Запускаю новую версию…", "Starting the new version…"))
+            ready = winutil.update_ready_event()
+            try:
+                try:
+                    proc = self._spawn_independent([exe, "--updated", old], os.path.dirname(exe))
+                except Exception:
+                    os.replace(old, exe)
+                    raise
+                # ждём, пока новая версия отметится «запустилась»; упала сразу — возвращаем старую
+                started, t_end = False, time.monotonic() + 60
+                while time.monotonic() < t_end:
+                    if winutil.wait_handle(ready, 400):
+                        started = True
+                        break
+                    if ready is None:
+                        time.sleep(0.4)
+                    if proc.poll() is not None:
+                        break
+                if not started and proc.poll() is not None:
+                    try:
+                        os.replace(old, exe)
+                    except OSError:
+                        pass
+                    code = proc.returncode
+                    raise IOError(L(f"новая версия не запустилась (код {code}) — оставил старую",
+                                    f"the new version did not start (code {code}) — kept the old one"))
+            finally:
+                winutil.close_handle(ready)
             self.log(L(f"Версия {ver} установлена — перезапускаюсь.", f"Version {ver} installed — restarting."))
             self.ui(self.quit)
         except Exception as e:
@@ -2826,6 +3350,53 @@ class App:
                                        + err + L("\n\nОткрыть страницу загрузки?", "\n\nOpen the download page?")):
                     webbrowser.open(page)
             self.ui(fallback)
+
+    @staticmethod
+    def _spawn_independent(args, cwd):
+        """Запуск нашего же exe как отдельной программы: чистое окружение PyInstaller и сброшенный
+        каталог DLL (иначе новая версия цепляется за временную папку старой)."""
+        import subprocess
+        frozen = getattr(sys, "frozen", False) and sys.platform == "win32"
+        if frozen:
+            try:
+                ctypes.windll.kernel32.SetDllDirectoryW(None)
+            except Exception:
+                frozen = False
+        try:
+            return subprocess.Popen(args, cwd=cwd, env=_clean_child_env(), close_fds=True,
+                                    creationflags=0x00000200 if sys.platform == "win32" else 0)
+        finally:
+            if frozen:
+                try:
+                    ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _remove_stale_old_exe():
+        """Остатки прошлых обновлений (DBDPerkLayer.exe.old) рядом с exe — удаляем тихо."""
+        if not getattr(sys, "frozen", False):
+            return
+
+        def job():
+            exe = sys.executable
+            folder, base = os.path.dirname(exe), os.path.basename(exe).lower()
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                return
+            for n in names:
+                nl = n.lower()
+                if nl.startswith(base + ".") and nl.endswith(".old"):
+                    for _ in range(20):
+                        try:
+                            os.remove(os.path.join(folder, n))
+                            break
+                        except FileNotFoundError:
+                            break
+                        except OSError:
+                            time.sleep(0.5)
+        threading.Thread(target=job, daemon=True).start()
 
     def _cleanup_after_update(self, old_path):
         """Новая версия запущена — удаляем старый exe (он мог ещё закрываться)."""
@@ -2966,6 +3537,10 @@ class Wizard:
         self.win.update_idletasks()
         x = app.root.winfo_rootx() + 60
         y = app.root.winfo_rooty() + 60
+        (wx, wy, ww, wh), _vs = app._screen_limits()
+        extra = int(160 * app._scale())          # шаги мастера бывают выше первого + заголовок окна
+        x = max(wx, min(x, wx + ww - self.win.winfo_reqwidth() - 16))
+        y = max(wy, min(y, wy + wh - self.win.winfo_reqheight() - extra))
         self.win.geometry(f"+{x}+{y}")
 
     def render(self):
@@ -3161,6 +3736,8 @@ def main():
     if "--updated" in sys.argv:
         i = sys.argv.index("--updated")
         updated_from = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+    if updated_from:
+        winutil.signal_update_ready()            # старая версия ждёт этого, чтобы закрыться
     if sys.platform == "win32":
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
